@@ -1,4 +1,4 @@
-use rusqlite::{Connection, Result, params};
+use rusqlite::Connection;
 
 // ================== INIT DATABASE =================================================
 pub fn init_database() -> Connection {

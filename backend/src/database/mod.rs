@@ -1,124 +1,522 @@
-use rusqlite::{Connection, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, params};
 
 mod helper;
-use crate::database::helper::init;
+
+// ===========================
+// LIBRARY MODEL
+// ===========================
+#[derive(Debug, Clone)]
+pub struct LibraryItem {
+    pub library_id: i64,
+    pub media_id: i64,
+    pub media_type: String,
+    pub title: String,
+    pub status: String,
+    pub score: Option<f64>,
+    pub progress: f64,
+    pub total_progress: Option<f64>,
+    pub progress_unit: Option<String>,
+    pub percentage: Option<f64>,
+    pub is_favorite: bool,
+    pub notes: Option<String>,
+}
+
+#[derive(Debug, Default)]
+pub struct Statistics {
+    pub total_count: i64,
+    pub completed_count: i64,
+    pub in_progress_count: i64,
+    pub favorite_count: i64,
+    pub average_score: Option<f64>,
+}
+
 // ===========================
 pub struct Database {
     database: Connection,
 }
 
-// ===========================
 impl Database {
-    // -----------------------
     pub fn init() -> Self {
-        let database_init = init::init_database();
         Self {
-            database: database_init,
+            database: helper::init::init_database(),
         }
     }
 
     // ==============================================================
-    // manage media
+    // Manage media
 
-    // add
+    pub fn add_media(
+        &self,
+        media_type: &str,
+        title: &str,
+        description: Option<&str>,
+        release_year: Option<i32>,
+        cover_url: Option<&str>,
+    ) -> Result<i64> {
+        self.database.execute(
+            "INSERT INTO media (type, title, description, release_year, cover_url) VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![media_type, title, description, release_year, cover_url],
+        )?;
+        Ok(self.database.last_insert_rowid())
+    }
 
-    // update
+    pub fn update_media(
+        &self,
+        media_id: i64,
+        media_type: &str,
+        title: &str,
+        description: Option<&str>,
+        release_year: Option<i32>,
+        cover_url: Option<&str>,
+    ) -> Result<bool> {
+        Ok(self.database.execute(
+            "UPDATE media SET type = ?1, title = ?2, description = ?3, release_year = ?4, cover_url = ?5 WHERE id = ?6",
+            params![media_type, title, description, release_year, cover_url, media_id],
+        )? > 0)
+    }
 
-    // get
+    pub fn delete_media(&self, media_id: i64) -> Result<bool> {
+        Ok(self
+            .database
+            .execute("DELETE FROM media WHERE id = ?1", [media_id])?
+            > 0)
+    }
 
-    // deleate
+    pub fn media_exists(&self, media_id: i64) -> Result<bool> {
+        self.database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM media WHERE id = ?1)",
+            [media_id],
+            |row| row.get(0),
+        )
+    }
 
-    // search
+    pub fn get_media(
+        &self,
+        media_id: i64,
+    ) -> Result<Option<(String, String, Option<String>, Option<i32>, Option<String>)>> {
+        self.database
+            .query_row(
+                "SELECT type, title, description, release_year, cover_url FROM media WHERE id=?1",
+                [media_id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            )
+            .optional()
+    }
 
-    // media_exist
+    pub fn get_media_by_type(&self, media_type: &str) -> Result<Vec<(i64, String)>> {
+        let mut statement = self
+            .database
+            .prepare("SELECT id, title FROM media WHERE type = ?1 ORDER BY title COLLATE NOCASE")?;
+        statement
+            .query_map([media_type], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .collect()
+    }
 
-    //get_media_by_type
+    pub fn search_media(&self, query: &str) -> Result<Vec<(i64, String, String)>> {
+        let pattern = format!("%{query}%");
+        let mut statement = self.database.prepare(
+            "SELECT id, type, title FROM media WHERE title LIKE ?1 COLLATE NOCASE ORDER BY title COLLATE NOCASE",
+        )?;
+        statement
+            .query_map([pattern], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .collect()
+    }
 
     // =============================================================
     // Media-specific information
 
-    // Anime
+    pub fn add_anime(
+        &self,
+        media_id: i64,
+        total_episodes: Option<i64>,
+        episode_duration: Option<i64>,
+        season: Option<&str>,
+    ) -> Result<()> {
+        self.database.execute("INSERT INTO anime (media_id, total_episodes, episode_duration, season) VALUES (?1, ?2, ?3, ?4)", params![media_id, total_episodes, episode_duration, season])?;
+        Ok(())
+    }
+    pub fn update_anime(
+        &self,
+        media_id: i64,
+        total_episodes: Option<i64>,
+        episode_duration: Option<i64>,
+        season: Option<&str>,
+    ) -> Result<bool> {
+        Ok(self.database.execute(
+            "UPDATE anime SET total_episodes=?1, episode_duration=?2, season=?3 WHERE media_id=?4",
+            params![total_episodes, episode_duration, season, media_id],
+        )? > 0)
+    }
+    pub fn get_anime(
+        &self,
+        media_id: i64,
+    ) -> Result<Option<(Option<i64>, Option<i64>, Option<String>)>> {
+        self.database
+            .query_row(
+                "SELECT total_episodes, episode_duration, season FROM anime WHERE media_id=?1",
+                [media_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+    }
+    pub fn delete_anime(&self, media_id: i64) -> Result<bool> {
+        Ok(self
+            .database
+            .execute("DELETE FROM anime WHERE media_id=?1", [media_id])?
+            > 0)
+    }
 
-    // - add_anime()
-    // update_anime()
-    // get_anime()
-    // delete_anime()
+    pub fn add_manga(
+        &self,
+        media_id: i64,
+        total_chapters: Option<f64>,
+        total_volumes: Option<i64>,
+        publication_status: Option<&str>,
+    ) -> Result<()> {
+        self.database.execute("INSERT INTO manga (media_id, total_chapters, total_volumes, publication_status) VALUES (?1, ?2, ?3, ?4)", params![media_id, total_chapters, total_volumes, publication_status])?;
+        Ok(())
+    }
+    pub fn update_manga(
+        &self,
+        media_id: i64,
+        total_chapters: Option<f64>,
+        total_volumes: Option<i64>,
+        publication_status: Option<&str>,
+    ) -> Result<bool> {
+        Ok(self.database.execute("UPDATE manga SET total_chapters=?1, total_volumes=?2, publication_status=?3 WHERE media_id=?4", params![total_chapters, total_volumes, publication_status, media_id])? > 0)
+    }
+    pub fn get_manga(
+        &self,
+        media_id: i64,
+    ) -> Result<Option<(Option<f64>, Option<i64>, Option<String>)>> {
+        self.database.query_row("SELECT total_chapters, total_volumes, publication_status FROM manga WHERE media_id=?1", [media_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
+    }
+    pub fn delete_manga(&self, media_id: i64) -> Result<bool> {
+        Ok(self
+            .database
+            .execute("DELETE FROM manga WHERE media_id=?1", [media_id])?
+            > 0)
+    }
 
-    // Manga
+    pub fn add_novel(
+        &self,
+        media_id: i64,
+        novel_format: Option<&str>,
+        total_chapters: Option<f64>,
+        total_volumes: Option<i64>,
+        total_pages: Option<i64>,
+    ) -> Result<()> {
+        self.database.execute("INSERT INTO novel (media_id, novel_format, total_chapters, total_volumes, total_pages) VALUES (?1, ?2, ?3, ?4, ?5)", params![media_id, novel_format, total_chapters, total_volumes, total_pages])?;
+        Ok(())
+    }
+    pub fn update_novel(
+        &self,
+        media_id: i64,
+        novel_format: Option<&str>,
+        total_chapters: Option<f64>,
+        total_volumes: Option<i64>,
+        total_pages: Option<i64>,
+    ) -> Result<bool> {
+        Ok(self.database.execute("UPDATE novel SET novel_format=?1, total_chapters=?2, total_volumes=?3, total_pages=?4 WHERE media_id=?5", params![novel_format, total_chapters, total_volumes, total_pages, media_id])? > 0)
+    }
+    pub fn get_novel(
+        &self,
+        media_id: i64,
+    ) -> Result<Option<(Option<String>, Option<f64>, Option<i64>, Option<i64>)>> {
+        self.database.query_row("SELECT novel_format, total_chapters, total_volumes, total_pages FROM novel WHERE media_id=?1", [media_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()
+    }
+    pub fn delete_novel(&self, media_id: i64) -> Result<bool> {
+        Ok(self
+            .database
+            .execute("DELETE FROM novel WHERE media_id=?1", [media_id])?
+            > 0)
+    }
 
-    // add_manga()
-    // update_manga()
-    // get_manga()
-    // delete_manga()
-
-    // Novel
-
-    // add_novel()
-    // update_novel()
-    // get_novel()
-    // delete_novel()
-
-    // Game
-
-    // add_game()
-    // update_game()
-    // get_game()
-    // delete_game()
+    pub fn add_game(
+        &self,
+        media_id: i64,
+        developer: Option<&str>,
+        platform: Option<&str>,
+        game_mode: Option<&str>,
+    ) -> Result<()> {
+        self.database.execute(
+            "INSERT INTO game (media_id, developer, platform, game_mode) VALUES (?1, ?2, ?3, ?4)",
+            params![media_id, developer, platform, game_mode],
+        )?;
+        Ok(())
+    }
+    pub fn update_game(
+        &self,
+        media_id: i64,
+        developer: Option<&str>,
+        platform: Option<&str>,
+        game_mode: Option<&str>,
+    ) -> Result<bool> {
+        Ok(self.database.execute(
+            "UPDATE game SET developer=?1, platform=?2, game_mode=?3 WHERE media_id=?4",
+            params![developer, platform, game_mode, media_id],
+        )? > 0)
+    }
+    pub fn get_game(
+        &self,
+        media_id: i64,
+    ) -> Result<Option<(Option<String>, Option<String>, Option<String>)>> {
+        self.database
+            .query_row(
+                "SELECT developer, platform, game_mode FROM game WHERE media_id=?1",
+                [media_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+    }
+    pub fn delete_game(&self, media_id: i64) -> Result<bool> {
+        Ok(self
+            .database
+            .execute("DELETE FROM game WHERE media_id=?1", [media_id])?
+            > 0)
+    }
 
     // =================================================================
     // Personal library management
 
-    //  add_to_library()	Add media to your library
-    //  remove_from_library()	Remove media from your library
-    //  get_library()	Get your entire library
-    //  get_library_item()	Get one library entry
-    //  is_in_library()	Check if media is already added
-    //  update_status()	Change planned, in-progress, completed, etc.
-    //  update_score()	Set personal rating
-    //  update_favorite()	Favorite or unfavorite
-    //  update_notes()	Add or edit personal notes
-    //  update_dates()	Change start and finish date
-    //  clear_library()	Remove all library entries
+    pub fn add_to_library(&self, media_id: i64) -> Result<i64> {
+        self.database
+            .execute("INSERT INTO library (media_id) VALUES (?1)", [media_id])?;
+        Ok(self.database.last_insert_rowid())
+    }
+    pub fn remove_from_library(&self, library_id: i64) -> Result<bool> {
+        Ok(self
+            .database
+            .execute("DELETE FROM library WHERE id=?1", [library_id])?
+            > 0)
+    }
+    pub fn is_in_library(&self, media_id: i64) -> Result<bool> {
+        self.database.query_row(
+            "SELECT EXISTS(SELECT 1 FROM library WHERE media_id=?1)",
+            [media_id],
+            |r| r.get(0),
+        )
+    }
+    pub fn clear_library(&self) -> Result<usize> {
+        self.database.execute("DELETE FROM library", [])
+    }
+
+    pub fn get_library(&self) -> Result<Vec<LibraryItem>> {
+        let mut statement = self.database.prepare("SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id ORDER BY l.updated_at DESC")?;
+        statement
+            .query_map([], Self::library_item_from_row)?
+            .collect()
+    }
+    pub fn get_library_item(&self, library_id: i64) -> Result<Option<LibraryItem>> {
+        self.database.query_row("SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id WHERE l.id=?1", [library_id], Self::library_item_from_row).optional()
+    }
+
+    fn library_item_from_row(row: &rusqlite::Row<'_>) -> Result<LibraryItem> {
+        Ok(LibraryItem {
+            library_id: row.get(0)?,
+            media_id: row.get(1)?,
+            media_type: row.get(2)?,
+            title: row.get(3)?,
+            status: row.get(4)?,
+            score: row.get(5)?,
+            progress: row.get(6)?,
+            total_progress: row.get(7)?,
+            progress_unit: row.get(8)?,
+            percentage: row.get(9)?,
+            is_favorite: row.get::<_, i64>(10)? != 0,
+            notes: row.get(11)?,
+        })
+    }
+
+    pub fn update_status(&self, library_id: i64, status: &str) -> Result<bool> {
+        Ok(self.database.execute(
+            "UPDATE library SET status=?1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+            params![status, library_id],
+        )? > 0)
+    }
+    pub fn update_score(&self, library_id: i64, score: Option<f64>) -> Result<bool> {
+        Ok(self.database.execute(
+            "UPDATE library SET score=?1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+            params![score, library_id],
+        )? > 0)
+    }
+    pub fn update_favorite(&self, library_id: i64, favorite: bool) -> Result<bool> {
+        Ok(self.database.execute(
+            "UPDATE library SET is_favorite=?1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+            params![favorite, library_id],
+        )? > 0)
+    }
+    pub fn update_notes(&self, library_id: i64, notes: Option<&str>) -> Result<bool> {
+        Ok(self.database.execute(
+            "UPDATE library SET notes=?1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+            params![notes, library_id],
+        )? > 0)
+    }
+    pub fn update_dates(
+        &self,
+        library_id: i64,
+        start_date: Option<&str>,
+        finish_date: Option<&str>,
+    ) -> Result<bool> {
+        Ok(self.database.execute("UPDATE library SET start_date=?1, finish_date=?2, updated_at=CURRENT_TIMESTAMP WHERE id=?3", params![start_date, finish_date, library_id])? > 0)
+    }
 
     // ===================================================================
     // Progress tracking
 
-    // update_progress()	Set current progress
-    // increment_progress()	Increase progress by a specified amount
-    // decrement_progress()	Decrease progress
-    // reset_progress()	Reset progress to zero
-    // get_progress()	Get current progress
-    // update_total_progress()	Update total episodes/chapters
-    // mark_completed()	Mark media as completed
-    // mark_as_planned()	Move media to planned
-    // get_completion_percentage()	Calculate completion percentage
+    pub fn update_progress(
+        &self,
+        library_id: i64,
+        progress: f64,
+        total_progress: Option<f64>,
+        progress_unit: &str,
+    ) -> Result<bool> {
+        Ok(self.database.execute("UPDATE library SET progress=?1, total_progress=?2, progress_unit=?3, updated_at=CURRENT_TIMESTAMP WHERE id=?4", params![progress.max(0.0), total_progress, progress_unit, library_id])? > 0)
+    }
+    pub fn increment_progress(&self, library_id: i64, amount: f64) -> Result<bool> {
+        Ok(self.database.execute("UPDATE library SET progress=MAX(0, progress + ?1), updated_at=CURRENT_TIMESTAMP WHERE id=?2", params![amount.max(0.0), library_id])? > 0)
+    }
+    pub fn decrement_progress(&self, library_id: i64, amount: f64) -> Result<bool> {
+        Ok(self.database.execute("UPDATE library SET progress=MAX(0, progress - ?1), updated_at=CURRENT_TIMESTAMP WHERE id=?2", params![amount.max(0.0), library_id])? > 0)
+    }
+    pub fn reset_progress(&self, library_id: i64) -> Result<bool> {
+        self.update_progress(library_id, 0.0, None, "")
+    }
+    pub fn get_progress(
+        &self,
+        library_id: i64,
+    ) -> Result<Option<(f64, Option<f64>, Option<String>)>> {
+        self.database
+            .query_row(
+                "SELECT progress, total_progress, progress_unit FROM library WHERE id=?1",
+                [library_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()
+    }
+    pub fn update_total_progress(&self, library_id: i64, total: Option<f64>) -> Result<bool> {
+        Ok(self.database.execute(
+            "UPDATE library SET total_progress=?1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+            params![total, library_id],
+        )? > 0)
+    }
+    pub fn mark_completed(&self, library_id: i64) -> Result<bool> {
+        Ok(self.database.execute("UPDATE library SET progress=COALESCE(total_progress, progress), status='completed', finish_date=DATE('now'), updated_at=CURRENT_TIMESTAMP WHERE id=?1", [library_id])? > 0)
+    }
+    pub fn mark_as_planned(&self, library_id: i64) -> Result<bool> {
+        self.update_status(library_id, "planned")
+    }
+    pub fn get_completion_percentage(&self, library_id: i64) -> Result<Option<f64>> {
+        self.database.query_row("SELECT CASE WHEN total_progress > 0 THEN ROUND(progress * 100.0 / total_progress, 1) ELSE NULL END FROM library WHERE id=?1", [library_id], |r| r.get(0)).optional().map(Option::flatten)
+    }
 
     // ======================================================================
     // Search, filter and sorting
 
-    // search_library()	Search your personal collection
-    // filter_library()	Filter by multiple conditions
-    // sort_library()	Sort library entries
-    // get_library_filtered()	Combine filtering, sorting, and search
+    pub fn search_library(&self, query: &str) -> Result<Vec<LibraryItem>> {
+        let pattern = format!("%{query}%");
+        let mut statement = self.database.prepare("SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id WHERE m.title LIKE ?1 COLLATE NOCASE ORDER BY l.updated_at DESC")?;
+        statement
+            .query_map([pattern], Self::library_item_from_row)?
+            .collect()
+    }
+    pub fn get_library_filtered(
+        &self,
+        media_type: Option<&str>,
+        status: Option<&str>,
+        favorites_only: bool,
+    ) -> Result<Vec<LibraryItem>> {
+        let mut statement = self.database.prepare("SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id WHERE (?1 IS NULL OR m.type=?1) AND (?2 IS NULL OR l.status=?2) AND (?3=0 OR l.is_favorite=1) ORDER BY l.updated_at DESC")?;
+        statement
+            .query_map(
+                params![media_type, status, favorites_only],
+                Self::library_item_from_row,
+            )?
+            .collect()
+    }
+
+    pub fn filter_library(
+        &self,
+        media_type: Option<&str>,
+        status: Option<&str>,
+        favorites_only: bool,
+    ) -> Result<Vec<LibraryItem>> {
+        self.get_library_filtered(media_type, status, favorites_only)
+    }
+    pub fn sort_library(&self, sort_by: &str, descending: bool) -> Result<Vec<LibraryItem>> {
+        let column = match sort_by {
+            "title" => "m.title COLLATE NOCASE",
+            "score" => "l.score",
+            "progress" => "l.progress",
+            _ => "l.updated_at",
+        };
+        let direction = if descending { "DESC" } else { "ASC" };
+        let sql = format!(
+            "SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id ORDER BY {column} {direction}"
+        );
+        let mut statement = self.database.prepare(&sql)?;
+        statement
+            .query_map([], Self::library_item_from_row)?
+            .collect()
+    }
 
     // =========================================================================
     // Dashboard and statistics
 
-    // get_statistics()	Get overall statistics
-    // get_total_count()	Total library items
-    // get_count_by_type()	Count anime, manga, novels, movies, games
-    // get_count_by_status()	Count by personal status
-    // get_completed_count()	Total completed items
-    // get_in_progress_count()	Currently active items
-    // get_favorite_count()	Number of favorites
-    // get_average_score()	Average personal rating
-    // get_recently_updated()	Recently modified entries
-    // get_continue_items()	Items to continue
-    // get_favorites()	Get favorite media
-    // get_random_media()	Get a random media recommendation
-
-    // =========================================================================
-    // etc
-
-    //
+    pub fn get_statistics(&self) -> Result<Statistics> {
+        self.database.query_row("SELECT COUNT(*), COALESCE(SUM(status='completed'), 0), COALESCE(SUM(status='in_progress'), 0), COALESCE(SUM(is_favorite), 0), AVG(score) FROM library", [], |r| Ok(Statistics { total_count: r.get(0)?, completed_count: r.get(1)?, in_progress_count: r.get(2)?, favorite_count: r.get(3)?, average_score: r.get(4)? }))
+    }
+    pub fn get_total_count(&self) -> Result<i64> {
+        self.database
+            .query_row("SELECT COUNT(*) FROM library", [], |r| r.get(0))
+    }
+    pub fn get_count_by_type(&self, media_type: &str) -> Result<i64> {
+        self.database.query_row(
+            "SELECT COUNT(*) FROM library l JOIN media m ON m.id=l.media_id WHERE m.type=?1",
+            [media_type],
+            |r| r.get(0),
+        )
+    }
+    pub fn get_count_by_status(&self, status: &str) -> Result<i64> {
+        self.database.query_row(
+            "SELECT COUNT(*) FROM library WHERE status=?1",
+            [status],
+            |r| r.get(0),
+        )
+    }
+    pub fn get_completed_count(&self) -> Result<i64> {
+        self.get_count_by_status("completed")
+    }
+    pub fn get_in_progress_count(&self) -> Result<i64> {
+        self.get_count_by_status("in_progress")
+    }
+    pub fn get_favorite_count(&self) -> Result<i64> {
+        self.database.query_row(
+            "SELECT COUNT(*) FROM library WHERE is_favorite=1",
+            [],
+            |r| r.get(0),
+        )
+    }
+    pub fn get_average_score(&self) -> Result<Option<f64>> {
+        self.database
+            .query_row("SELECT AVG(score) FROM library", [], |r| r.get(0))
+    }
+    pub fn get_recently_updated(&self, limit: usize) -> Result<Vec<LibraryItem>> {
+        let mut statement = self.database.prepare("SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id ORDER BY l.updated_at DESC LIMIT ?1")?;
+        statement
+            .query_map([limit as i64], Self::library_item_from_row)?
+            .collect()
+    }
+    pub fn get_continue_items(&self, limit: usize) -> Result<Vec<LibraryItem>> {
+        let mut statement = self.database.prepare("SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id WHERE l.status='in_progress' ORDER BY l.updated_at DESC LIMIT ?1")?;
+        statement
+            .query_map([limit as i64], Self::library_item_from_row)?
+            .collect()
+    }
+    pub fn get_favorites(&self) -> Result<Vec<LibraryItem>> {
+        self.get_library_filtered(None, None, true)
+    }
+    pub fn get_random_media(&self) -> Result<Option<LibraryItem>> {
+        self.database.query_row("SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id ORDER BY RANDOM() LIMIT 1", [], Self::library_item_from_row).optional()
+    }
 }
