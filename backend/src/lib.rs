@@ -1,0 +1,13 @@
+mod database;
+// ===========================
+
+pub struct Backend {
+    pub database: database::Database,
+}
+// ===========================
+
+pub fn init() -> Backend {
+    Backend {
+        database: database::Database::init(),
+    }
+}
