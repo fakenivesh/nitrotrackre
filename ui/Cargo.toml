@@ -5,3 +5,7 @@ edition = "2024"
 
 [dependencies]
 backend = { path = "../backend" }
+
+[target.'cfg(target_os = "linux")'.dependencies]
+crossterm = "0.28"
+ratatui = "0.29"

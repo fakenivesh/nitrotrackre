@@ -1,4 +1,4 @@
-mod database;
+pub mod database;
 // ===========================
 
 pub struct Backend {
