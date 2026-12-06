@@ -90,6 +90,44 @@ impl Database {
         )
     }
 
+    /// Insert or refresh a local anime/manga and its personal library entry.
+    pub fn sync_anilist_entry(&self, entry: &crate::anilist::AniListEntry) -> Result<()> {
+        let linked_id = match entry.media_type.as_str() {
+            "anime" => self.database.query_row("SELECT media_id FROM anime WHERE anilist_url=?1", [&entry.anilist_url], |r| r.get::<_, i64>(0)).optional()?,
+            "manga" => self.database.query_row("SELECT media_id FROM manga WHERE anilist_url=?1", [&entry.anilist_url], |r| r.get::<_, i64>(0)).optional()?,
+            _ => None,
+        };
+        let by_title = if linked_id.is_none() {
+            self.database.query_row("SELECT id FROM media WHERE type=?1 AND title=?2 COLLATE NOCASE", params![entry.media_type, entry.title], |r| r.get::<_, i64>(0)).optional()?
+        } else { None };
+        let media_id = if let Some(id) = linked_id.or(by_title) {
+            self.database.execute("UPDATE media SET title=?1, release_year=COALESCE(?2, release_year), cover_url=COALESCE(?3, cover_url) WHERE id=?4", params![entry.title, entry.year, entry.cover_url, id])?;
+            id
+        } else {
+            self.add_media(&entry.media_type, &entry.title, None, entry.year, entry.cover_url.as_deref())?
+        };
+
+        match entry.media_type.as_str() {
+            "anime" => {
+                let episodes = entry.total.map(|n| n as i64);
+                let updated = self.update_anime(media_id, episodes, None, None, Some(&entry.anilist_url))?;
+                if !updated { self.add_anime(media_id, episodes, None, None, Some(&entry.anilist_url))?; }
+            }
+            "manga" => {
+                let updated = self.update_manga(media_id, entry.total, None, None, Some(&entry.anilist_url))?;
+                if !updated { self.add_manga(media_id, entry.total, None, None, Some(&entry.anilist_url))?; }
+            }
+            _ => return Ok(()),
+        }
+        let library_id = if self.is_in_library(media_id)? {
+            self.database.query_row("SELECT id FROM library WHERE media_id=?1", [media_id], |r| r.get::<_, i64>(0))?
+        } else { self.add_to_library(media_id)? };
+        self.update_status(library_id, &entry.status)?;
+        self.update_score(library_id, entry.score)?;
+        self.update_progress(library_id, entry.progress, entry.total, if entry.media_type == "anime" { "episodes" } else { "chapters" })?;
+        Ok(())
+    }
+
     pub fn get_media(
         &self,
         media_id: i64,

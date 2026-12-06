@@ -1,5 +1,6 @@
 pub mod database;
 pub mod image_cache;
+pub mod anilist;
 // ===========================
 
 pub struct Backend {

@@ -164,6 +164,7 @@ Keys are handled by `handle_key()` in `ui/src/platform/linux.rs`. When a prompt 
 | `k` / Up | Catalog | Move selection up |
 | `/` | Anywhere | Open title search prompt |
 | `a` | Catalog | Add media through type, title, and year prompts |
+| `I` | Anywhere | Import a public AniList user's anime and manga list by username |
 | `c` | Catalog | Add selected media to the collection if not already present |
 | `d` | Catalog | Remove selected item from the collection; retain catalog record |
 | `D` | Catalog | Delete selected media record (its foreign-key dependents cascade) |
@@ -213,10 +214,12 @@ The `m` prompt parses comma-separated values. Empty fields are stored as null. N
 
 | Type | Input order | Example |
 | --- | --- | --- |
-| Anime | episodes, episode duration in minutes, season | `12,24,Spring 2025` |
-| Manga | chapters, volumes, publication status | `85.5,9,ongoing` |
+| Anime | episodes, episode duration in minutes, season, AniList URL | `12,24,Spring 2025,https://anilist.co/anime/1` |
+| Manga | chapters, volumes, publication status, AniList URL | `85.5,9,ongoing,https://anilist.co/manga/1` |
 | Novel | format, chapters, volumes, pages | `light novel,120,8,2400` |
 | Game | developer, platform, mode | `Studio,PC,Single-player` |
+
+The AniList import (`I`) fetches the public anime and manga lists for the entered username. It matches existing catalog entries by AniList URL first and exact title second, then creates missing items. Repeated imports refresh status, progress, total when available, score, release year, and cover from AniList. The import uses `curl` and requires an internet connection. AniList progress and scores map to the app's episode/chapter progress and 0–10 score fields.
 
 Movie currently has no additional metadata fields, so the UI reports that there are no details for that type.
 

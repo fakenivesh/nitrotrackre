@@ -32,6 +32,7 @@ enum View {
 #[derive(Clone)]
 enum Prompt {
     Search,
+    AniListSync,
     AddType,
     AddTitle(String),
     AddYear { media_type: String, title: String },
@@ -275,6 +276,23 @@ impl App {
                     self.prompt(Prompt::AddTitle(media_type));
                 } else {
                     self.message = "Type must be anime, manga, novel, movie, or game".into();
+                }
+            }
+            Prompt::AniListSync => {
+                if let Err(error) = backend::anilist::validate_username(&input) {
+                    self.message = error.to_string();
+                    return;
+                }
+                match backend::anilist::fetch_user_list(&input) {
+                    Ok(entries) => {
+                        let count = entries.len();
+                        let result = entries.iter().try_for_each(|entry| self.backend.database.sync_anilist_entry(entry));
+                        self.message = match result {
+                            Ok(()) => format!("Imported {count} anime/manga entries from AniList user {input}"),
+                            Err(error) => format!("AniList import stopped after a database error: {error}"),
+                        };
+                    }
+                    Err(error) => self.message = error,
                 }
             }
             Prompt::AddTitle(media_type) => {
@@ -636,6 +654,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Up | KeyCode::Char('k') => app.selected = app.selected.saturating_sub(1),
         KeyCode::Char('/') => app.prompt(Prompt::Search),
+        KeyCode::Char('I') => app.prompt(Prompt::AniListSync),
         KeyCode::Char('a') if app.view != View::Dashboard => app.prompt(Prompt::AddType),
         KeyCode::Char('c') if app.view == View::Catalog => {
             if let Some((id, _, title)) = app.selected_catalog() {
@@ -870,10 +889,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         View::Catalog => draw_catalog(frame, app, areas[1]),
     }
     let (help_first, help_second, help_third) = match app.view {
-        View::Dashboard => ("g random pick · Tab / 1–7 switch views", "", "q quit"),
+        View::Dashboard => ("g random pick · I AniList import · Tab / 1–7 switch views", "", "q quit"),
         View::Catalog => (
             "x type · h status · F favorites · l membership · o sort · O order · / search",
-            "a add · c/d collection · e rename · m metadata · u cover · s status",
+            "a add · c/d collection · e rename · m metadata · u cover · s status · I AniList import",
             "C complete · P plan · f favorite · +/- · p/t/r progress · v score · n notes · b dates · X clear",
         ),
     };
@@ -905,6 +924,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     if let Some(prompt) = &app.prompt {
         let (label, hint) = match prompt {
             Prompt::Search => ("Search", "type a title; empty clears the search"),
+            Prompt::AniListSync => ("Import AniList list", "enter a public AniList username"),
             Prompt::AddType => ("Add media", "anime / manga / novel / movie / game"),
             Prompt::AddTitle(_) => ("Title", "enter a title"),
             Prompt::AddYear { .. } => ("Release year", "enter a year or leave empty"),
