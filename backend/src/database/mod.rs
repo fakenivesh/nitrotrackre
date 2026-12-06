@@ -103,22 +103,22 @@ impl Database {
             .optional()
     }
 
-    pub fn get_media_by_type(&self, media_type: &str) -> Result<Vec<(i64, String)>> {
+    pub fn get_media_by_type(&self, media_type: &str) -> Result<Vec<(i64, String, Option<i32>)>> {
         let mut statement = self
             .database
-            .prepare("SELECT id, title FROM media WHERE type = ?1 ORDER BY title COLLATE NOCASE")?;
+            .prepare("SELECT id, title, release_year FROM media WHERE type = ?1 ORDER BY title COLLATE NOCASE")?;
         statement
-            .query_map([media_type], |row| Ok((row.get(0)?, row.get(1)?)))?
+            .query_map([media_type], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
             .collect()
     }
 
-    pub fn search_media(&self, query: &str) -> Result<Vec<(i64, String, String)>> {
+    pub fn search_media(&self, query: &str) -> Result<Vec<(i64, String, String, Option<i32>)>> {
         let pattern = format!("%{query}%");
         let mut statement = self.database.prepare(
-            "SELECT id, type, title FROM media WHERE title LIKE ?1 COLLATE NOCASE ORDER BY title COLLATE NOCASE",
+            "SELECT id, type, title, release_year FROM media WHERE title LIKE ?1 COLLATE NOCASE ORDER BY title COLLATE NOCASE",
         )?;
         statement
-            .query_map([pattern], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)))?
+            .query_map([pattern], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)))?
             .collect()
     }
 

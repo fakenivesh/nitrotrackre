@@ -1,24 +1,31 @@
-use std::{io, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    io,
+    path::PathBuf,
+    sync::mpsc::{self, Receiver, Sender, TryRecvError},
+    time::Duration,
+};
 
 use backend::{Backend, database::LibraryItem};
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent},
     execute,
-    terminal::{EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode},
+    terminal::{
+        EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, window_size,
+    },
 };
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
-    text::{Line, Span},
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, Wrap},
+    text::Line,
+    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap},
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum View {
     Dashboard,
-    Library,
     Catalog,
 }
 
@@ -46,14 +53,26 @@ struct App {
     prompt: Option<Prompt>,
     input: String,
     query: Option<String>,
-    type_filter: Option<String>,
-    status_filter: Option<String>,
-    favorites_only: bool,
-    sort_by: String,
-    descending: bool,
+    catalog_type: Option<String>,
     message: String,
-    catalog: Vec<(i64, String, String)>,
+    catalog: Vec<(i64, String, String, Option<i32>)>,
+    catalog_availability: Option<bool>,
+    catalog_descending: bool,
+    catalog_sort_by: String,
+    catalog_status_filter: Option<String>,
+    catalog_favorites_only: bool,
     library: Vec<LibraryItem>,
+    rendered_cover: Option<(i64, String, PathBuf, Rect)>,
+    cover_fetch_tx: Sender<CoverFetchResult>,
+    cover_fetch_rx: Receiver<CoverFetchResult>,
+    pending_covers: HashSet<String>,
+    failed_covers: HashMap<String, String>,
+}
+
+struct CoverFetchResult {
+    media_id: i64,
+    url: String,
+    result: io::Result<PathBuf>,
 }
 
 pub fn run() -> io::Result<()> {
@@ -62,6 +81,7 @@ pub fn run() -> io::Result<()> {
     execute!(stdout, EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     let result = app_loop(&mut terminal);
+    clear_kitty_cover();
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
@@ -69,6 +89,7 @@ pub fn run() -> io::Result<()> {
 }
 
 fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
+    let (cover_fetch_tx, cover_fetch_rx) = mpsc::channel();
     let mut app = App {
         backend: backend::init(),
         view: View::Dashboard,
@@ -76,18 +97,26 @@ fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result
         prompt: None,
         input: String::new(),
         query: None,
-        type_filter: None,
-        status_filter: None,
-        favorites_only: false,
-        sort_by: "updated".into(),
-        descending: true,
+        catalog_type: None,
         message: "Ready".into(),
         catalog: Vec::new(),
+        catalog_availability: None,
+        catalog_descending: false,
+        catalog_sort_by: "updated".into(),
+        catalog_status_filter: None,
+        catalog_favorites_only: false,
         library: Vec::new(),
+        rendered_cover: None,
+        cover_fetch_tx,
+        cover_fetch_rx,
+        pending_covers: HashSet::new(),
+        failed_covers: HashMap::new(),
     };
     loop {
         app.refresh();
+        poll_cover_fetches(&mut app);
         terminal.draw(|frame| draw(frame, &app))?;
+        render_selected_cover(&mut app, terminal)?;
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(key) = event::read()? {
                 if handle_key(&mut app, key) {
@@ -101,18 +130,45 @@ fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result
 impl App {
     fn refresh(&mut self) {
         if self.view == View::Catalog {
+            self.library = self.backend.database.get_library().unwrap_or_default();
+            let library_by_id: HashMap<_, _> = self
+                .library
+                .iter()
+                .map(|item| (item.media_id, item))
+                .collect();
+            let recent_rank: HashMap<_, _> = self
+                .library
+                .iter()
+                .enumerate()
+                .map(|(rank, item)| (item.media_id, rank))
+                .collect();
             self.catalog = if let Some(query) = self.query.as_deref() {
-                self.backend
+                let matches = self
+                    .backend
                     .database
                     .search_media(query)
-                    .unwrap_or_default()
-            } else if let Some(kind) = self.type_filter.as_deref() {
+                    .unwrap_or_default();
+                matches
+                    .into_iter()
+                    .filter_map(|(id, kind, title, year)| {
+                        if self
+                            .catalog_type
+                            .as_deref()
+                            .is_none_or(|filter| filter == kind)
+                        {
+                            Some((id, kind, title, year))
+                        } else {
+                            None
+                        }
+                    })
+                    .collect()
+            } else if let Some(kind) = self.catalog_type.as_deref() {
                 self.backend
                     .database
                     .get_media_by_type(kind)
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|(id, title)| (id, kind.to_owned(), title))
+                    .map(|(id, title, year)| (id, kind.to_owned(), title, year))
                     .collect()
             } else {
                 ["anime", "manga", "novel", "movie", "game"]
@@ -123,61 +179,51 @@ impl App {
                             .get_media_by_type(kind)
                             .unwrap_or_default()
                             .into_iter()
-                            .map(move |(id, title)| (id, kind.to_owned(), title))
+                            .map(move |(id, title, year)| (id, kind.to_owned(), title, year))
                     })
                     .collect()
             };
-        } else {
-            self.library = if let Some(query) = self.query.as_deref() {
-                self.backend
-                    .database
-                    .search_library(query)
-                    .unwrap_or_default()
-            } else if self.favorites_only {
-                self.backend.database.get_favorites().unwrap_or_default()
-            } else if self.type_filter.is_none() && self.status_filter.is_none() {
-                self.backend.database.get_library().unwrap_or_default()
-            } else {
-                self.backend
-                    .database
-                    .filter_library(
-                        self.type_filter.as_deref(),
-                        self.status_filter.as_deref(),
-                        false,
-                    )
-                    .unwrap_or_default()
-            };
-            if self.query.is_none()
-                && self.type_filter.is_none()
-                && self.status_filter.is_none()
-                && !self.favorites_only
-            {
-                self.library = if self.sort_by == "updated" {
-                    self.backend.database.get_library().unwrap_or_default()
-                } else {
-                    self.backend
-                        .database
-                        .sort_library(&self.sort_by, self.descending)
-                        .unwrap_or_default()
-                };
-            } else {
-                match self.sort_by.as_str() {
-                    "title" => self.library.sort_by_key(|item| item.title.to_lowercase()),
-                    "score" => self.library.sort_by(|a, b| {
-                        a.score
-                            .partial_cmp(&b.score)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    }),
-                    "progress" => self.library.sort_by(|a, b| {
-                        a.progress
-                            .partial_cmp(&b.progress)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    }),
-                    _ => {}
-                }
-                if self.descending {
-                    self.library.reverse();
-                }
+            if let Some(in_library) = self.catalog_availability {
+                self.catalog
+                    .retain(|(id, _, _, _)| library_by_id.contains_key(id) == in_library);
+            }
+            if let Some(status) = self.catalog_status_filter.as_deref() {
+                self.catalog.retain(|(id, _, _, _)| {
+                    library_by_id
+                        .get(id)
+                        .is_some_and(|item| item.status == status)
+                });
+            }
+            if self.catalog_favorites_only {
+                self.catalog.retain(|(id, _, _, _)| {
+                    library_by_id.get(id).is_some_and(|item| item.is_favorite)
+                });
+            }
+            match self.catalog_sort_by.as_str() {
+                "title" => self
+                    .catalog
+                    .sort_by_key(|(_, _, title, _)| title.to_lowercase()),
+                "year" => self.catalog.sort_by_key(|(_, _, _, year)| year.unwrap_or(i32::MIN)),
+                "score" => self.catalog.sort_by(|(left_id, _, _, _), (right_id, _, _, _)| {
+                    library_by_id
+                        .get(left_id)
+                        .and_then(|item| item.score)
+                        .partial_cmp(&library_by_id.get(right_id).and_then(|item| item.score))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                "progress" => self.catalog.sort_by(|(left_id, _, _, _), (right_id, _, _, _)| {
+                    library_by_id
+                        .get(left_id)
+                        .map(|item| item.progress)
+                        .partial_cmp(&library_by_id.get(right_id).map(|item| item.progress))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                }),
+                _ => self
+                    .catalog
+                    .sort_by_key(|(id, _, _, _)| recent_rank.get(id).copied().unwrap_or(usize::MAX)),
+            }
+            if self.catalog_descending {
+                self.catalog.reverse();
             }
         }
         let len = self.current_len();
@@ -187,16 +233,21 @@ impl App {
     fn current_len(&self) -> usize {
         match self.view {
             View::Catalog => self.catalog.len(),
-            View::Library => self.library.len(),
             View::Dashboard => 0,
         }
     }
 
     fn selected_library(&self) -> Option<LibraryItem> {
-        self.library.get(self.selected).cloned()
+        let (media_id, _, _) = self.selected_catalog()?;
+        self.library
+            .iter()
+            .find(|item| item.media_id == media_id)
+            .cloned()
     }
     fn selected_catalog(&self) -> Option<(i64, String, String)> {
-        self.catalog.get(self.selected).cloned()
+        self.catalog
+            .get(self.selected)
+            .map(|(id, kind, title, _)| (*id, kind.clone(), title.clone()))
     }
 
     fn prompt(&mut self, prompt: Prompt) {
@@ -287,11 +338,26 @@ impl App {
                 let current = self.backend.database.get_media(media_id);
                 self.message = match current {
                     Ok(Some((kind, title, description, year, cover))) => {
-                        let cover = if input.is_empty() { cover } else { Some(input.clone()) };
+                        let cover = if input.is_empty() {
+                            cover
+                        } else {
+                            Some(input.clone())
+                        };
                         match self.backend.database.update_media(
-                            media_id, &kind, &title, description.as_deref(), year, cover.as_deref(),
+                            media_id,
+                            &kind,
+                            &title,
+                            description.as_deref(),
+                            year,
+                            cover.as_deref(),
                         ) {
-                            Ok(true) => if input.is_empty() { "Cover unchanged".into() } else { "Cover photo saved".into() },
+                            Ok(true) => {
+                                if input.is_empty() {
+                                    "Cover unchanged".into()
+                                } else {
+                                    "Cover photo saved".into()
+                                }
+                            }
                             Ok(false) => "Media not found".into(),
                             Err(error) => error.to_string(),
                         }
@@ -314,7 +380,7 @@ impl App {
                     };
                     self.selected = 0;
                 } else {
-                    self.message = "Library clear cancelled; enter CLEAR to confirm".into();
+                    self.message = "Collection clear cancelled; enter CLEAR to confirm".into();
                 }
             }
             Prompt::Progress => self.with_selected_library(|db, item| {
@@ -492,13 +558,48 @@ impl App {
         action: impl FnOnce(&backend::database::Database, &LibraryItem) -> Result<String, String>,
     ) {
         let Some(item) = self.selected_library() else {
-            self.message = "Select a library item first".into();
+            self.message = "Select an item in the collection first".into();
             return;
         };
         self.message = match action(&self.backend.database, &item) {
             Ok(message) => message,
             Err(error) => error,
         };
+    }
+}
+
+fn active_tab(app: &App) -> usize {
+    match app.view {
+        View::Dashboard => 0,
+        View::Catalog => match app.catalog_type.as_deref() {
+            None => 1,
+            Some("anime") => 2,
+            Some("manga") => 3,
+            Some("novel") => 4,
+            Some("movie") => 5,
+            Some("game") => 6,
+            Some(_) => 1,
+        },
+    }
+}
+
+fn activate_tab(app: &mut App, tab: usize) {
+    let old_view = app.view;
+    let old_catalog_type = app.catalog_type.clone();
+    match tab {
+        0 => app.view = View::Dashboard,
+        1 => {
+            app.view = View::Catalog;
+            app.catalog_type = None;
+        }
+        2..=6 => {
+            app.view = View::Catalog;
+            app.catalog_type = Some(["anime", "manga", "novel", "movie", "game"][tab - 2].into());
+        }
+        _ => return,
+    }
+    if app.view != old_view || app.catalog_type != old_catalog_type {
+        app.selected = 0;
     }
 }
 
@@ -520,16 +621,14 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     }
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return true,
-        KeyCode::Char('1') => app.view = View::Dashboard,
-        KeyCode::Char('2') => app.view = View::Library,
-        KeyCode::Char('3') => app.view = View::Catalog,
-        KeyCode::Tab => {
-            app.view = match app.view {
-                View::Dashboard => View::Library,
-                View::Library => View::Catalog,
-                View::Catalog => View::Dashboard,
-            }
-        }
+        KeyCode::Char('1') => activate_tab(app, 0),
+        KeyCode::Char('2') => activate_tab(app, 1),
+        KeyCode::Char('3') => activate_tab(app, 2),
+        KeyCode::Char('4') => activate_tab(app, 3),
+        KeyCode::Char('5') => activate_tab(app, 4),
+        KeyCode::Char('6') => activate_tab(app, 5),
+        KeyCode::Char('7') => activate_tab(app, 6),
+        KeyCode::Tab => activate_tab(app, (active_tab(app) + 1) % 7),
         KeyCode::Down | KeyCode::Char('j') => {
             app.selected = (app.selected + 1).min(app.current_len().saturating_sub(1))
         }
@@ -550,7 +649,7 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 }
             }
         }
-        KeyCode::Char('d') if app.view == View::Library => app.with_selected_library(|db, item| {
+        KeyCode::Char('d') if app.view == View::Catalog => app.with_selected_library(|db, item| {
             let removed = db
                 .remove_from_library(item.library_id)
                 .map_err(|e| e.to_string())?;
@@ -580,20 +679,6 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 app.prompt(Prompt::Cover { media_id });
             }
         }
-        KeyCode::Char('i') if app.view == View::Catalog => {
-            if let Some((media_id, _, title)) = app.selected_catalog() {
-                app.message = match app.backend.database.get_media(media_id) {
-                    Ok(Some((_, _, _, _, Some(path)))) => {
-                        match std::process::Command::new("xdg-open").arg(&path).spawn() {
-                            Ok(_) => format!("Opening cover for {title}"),
-                            Err(error) => format!("Could not open cover: {error}"),
-                        }
-                    }
-                    Ok(_) => "No cover photo set; press u to add a file path or URL".into(),
-                    Err(error) => error.to_string(),
-                };
-            }
-        }
         KeyCode::Char('m') if app.view == View::Catalog => {
             if let Some((media_id, media_type, _)) = app.selected_catalog() {
                 app.prompt = Some(Prompt::Metadata {
@@ -620,25 +705,25 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             }
         }
         KeyCode::Char('X') => app.prompt(Prompt::ClearLibrary),
-        KeyCode::Char('+') | KeyCode::Char('=') if app.view == View::Library => app
+        KeyCode::Char('+') | KeyCode::Char('=') if app.view == View::Catalog => app
             .with_selected_library(|db, item| {
                 db.increment_progress(item.library_id, 1.0)
                     .map_err(|e| e.to_string())?;
                 Ok("Progress increased".into())
             }),
-        KeyCode::Char('-') if app.view == View::Library => app.with_selected_library(|db, item| {
+        KeyCode::Char('-') if app.view == View::Catalog => app.with_selected_library(|db, item| {
             db.decrement_progress(item.library_id, 1.0)
                 .map_err(|e| e.to_string())?;
             Ok("Progress decreased".into())
         }),
-        KeyCode::Char('p') if app.view == View::Library => app.prompt(Prompt::Progress),
-        KeyCode::Char('t') if app.view == View::Library => app.prompt(Prompt::Total),
-        KeyCode::Char('r') if app.view == View::Library => app.with_selected_library(|db, item| {
+        KeyCode::Char('p') if app.view == View::Catalog => app.prompt(Prompt::Progress),
+        KeyCode::Char('t') if app.view == View::Catalog => app.prompt(Prompt::Total),
+        KeyCode::Char('r') if app.view == View::Catalog => app.with_selected_library(|db, item| {
             db.reset_progress(item.library_id)
                 .map_err(|e| e.to_string())?;
             Ok("Progress reset".into())
         }),
-        KeyCode::Char('s') if app.view == View::Library => app.with_selected_library(|db, item| {
+        KeyCode::Char('s') if app.view == View::Catalog => app.with_selected_library(|db, item| {
             let next = match item.status.as_str() {
                 "planned" => "in_progress",
                 "in_progress" => "on_hold",
@@ -650,17 +735,17 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 .map_err(|e| e.to_string())?;
             Ok(format!("Status: {}", next.replace('_', " ")))
         }),
-        KeyCode::Char('C') if app.view == View::Library => app.with_selected_library(|db, item| {
+        KeyCode::Char('C') if app.view == View::Catalog => app.with_selected_library(|db, item| {
             db.mark_completed(item.library_id)
                 .map_err(|e| e.to_string())?;
             Ok("Marked completed".into())
         }),
-        KeyCode::Char('P') if app.view == View::Library => app.with_selected_library(|db, item| {
+        KeyCode::Char('P') if app.view == View::Catalog => app.with_selected_library(|db, item| {
             db.mark_as_planned(item.library_id)
                 .map_err(|e| e.to_string())?;
             Ok("Moved to planned".into())
         }),
-        KeyCode::Char('f') if app.view == View::Library => app.with_selected_library(|db, item| {
+        KeyCode::Char('f') if app.view == View::Catalog => app.with_selected_library(|db, item| {
             db.update_favorite(item.library_id, !item.is_favorite)
                 .map_err(|e| e.to_string())?;
             Ok(if item.is_favorite {
@@ -669,17 +754,23 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 "Added favorite".into()
             })
         }),
-        KeyCode::Char('v') if app.view == View::Library => app.prompt(Prompt::Score),
-        KeyCode::Char('n') if app.view == View::Library => app.prompt(Prompt::Notes),
-        KeyCode::Char('b') if app.view == View::Library => app.prompt(Prompt::Dates),
-        KeyCode::Char('F') => {
-            app.favorites_only = !app.favorites_only;
-            app.query = None;
-            app.view = View::Library;
+        KeyCode::Char('l') if app.view == View::Catalog => {
+            app.catalog_availability = match app.catalog_availability {
+                None => Some(true),
+                Some(true) => Some(false),
+                Some(false) => None,
+            };
             app.selected = 0;
         }
-        KeyCode::Char('x') if app.view == View::Library || app.view == View::Catalog => {
-            app.type_filter = match app.type_filter.as_deref() {
+        KeyCode::Char('v') if app.view == View::Catalog => app.prompt(Prompt::Score),
+        KeyCode::Char('n') if app.view == View::Catalog => app.prompt(Prompt::Notes),
+        KeyCode::Char('b') if app.view == View::Catalog => app.prompt(Prompt::Dates),
+        KeyCode::Char('F') if app.view == View::Catalog => {
+            app.catalog_favorites_only = !app.catalog_favorites_only;
+            app.selected = 0;
+        }
+        KeyCode::Char('x') if app.view == View::Catalog => {
+            app.catalog_type = match app.catalog_type.as_deref() {
                 None => Some("anime".into()),
                 Some("anime") => Some("manga".into()),
                 Some("manga") => Some("novel".into()),
@@ -690,8 +781,8 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             app.query = None;
             app.selected = 0;
         }
-        KeyCode::Char('h') if app.view == View::Library => {
-            app.status_filter = match app.status_filter.as_deref() {
+        KeyCode::Char('h') if app.view == View::Catalog => {
+            app.catalog_status_filter = match app.catalog_status_filter.as_deref() {
                 None => Some("planned".into()),
                 Some("planned") => Some("in_progress".into()),
                 Some("in_progress") => Some("completed".into()),
@@ -702,28 +793,36 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             app.query = None;
             app.selected = 0;
         }
-        KeyCode::Char('o') if app.view == View::Library => {
-            app.sort_by = match app.sort_by.as_str() {
+        KeyCode::Char('o') if app.view == View::Catalog => {
+            app.catalog_sort_by = match app.catalog_sort_by.as_str() {
                 "updated" => "title",
                 "title" => "score",
                 "score" => "progress",
+                "progress" => "year",
                 _ => "updated",
             }
             .into();
-            app.descending = !app.descending;
+            app.selected = 0;
         }
-        KeyCode::Char('0') => {
+        KeyCode::Char('O') if app.view == View::Catalog => {
+            app.catalog_descending = !app.catalog_descending;
+            app.selected = 0;
+        }
+        KeyCode::Char('0') if app.view == View::Catalog => {
             app.query = None;
-            app.type_filter = None;
-            app.status_filter = None;
-            app.favorites_only = false;
-            app.sort_by = "updated".into();
+            app.catalog_type = None;
+            app.catalog_availability = None;
+            app.catalog_status_filter = None;
+            app.catalog_favorites_only = false;
+            app.catalog_sort_by = "updated".into();
+            app.catalog_descending = false;
+            app.message = "Collection filters cleared".into();
             app.selected = 0;
         }
         KeyCode::Char('g') if app.view == View::Dashboard => {
             app.message = match app.backend.database.get_random_media() {
                 Ok(Some(item)) => format!("Try: {}", item.title),
-                Ok(None) => "Your library is empty".into(),
+                Ok(None) => "Your collection is empty".into(),
                 Err(e) => e.to_string(),
             };
         }
@@ -738,47 +837,68 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .constraints([
             Constraint::Length(3),
             Constraint::Min(5),
-            Constraint::Length(3),
+            Constraint::Length(4),
         ])
         .split(frame.area());
-    let heading = Line::from(vec![
-        Span::styled(
-            " NITROTRACK ",
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  1 Dashboard   2 Library   3 Catalog"),
-    ]);
-    frame.render_widget(
-        Paragraph::new(heading).block(Block::default().borders(Borders::BOTTOM)),
-        areas[0],
+    let tabs = Tabs::new(vec![
+        "1 Dashboard",
+        "2 All",
+        "3 Anime",
+        "4 Manga",
+        "5 Novel",
+        "6 Movie",
+        "7 Game",
+    ])
+    .select(active_tab(app))
+    .style(Style::default().fg(Color::DarkGray))
+    .highlight_style(
+        Style::default()
+            .fg(Color::Cyan)
+            .add_modifier(Modifier::BOLD),
+    )
+    .divider(" ")
+    .block(
+        Block::default()
+            .title(" NITROTRACK ")
+            .borders(Borders::BOTTOM),
     );
+    frame.render_widget(tabs, areas[0]);
     match app.view {
         View::Dashboard => draw_dashboard(frame, app, areas[1]),
-        View::Library => draw_library(frame, app, areas[1]),
         View::Catalog => draw_catalog(frame, app, areas[1]),
     }
-    let help = match app.view {
-        View::Dashboard => "g random pick · Tab/1/2/3 navigate · q quit",
-        View::Library => {
-            "a add · / search · x type · h status · F favorites · o sort · p progress · +/- step · t total · s status · C complete · P planned · v score · f favorite · n notes · b dates · d remove · X clear library · 0 reset filters"
-        }
-        View::Catalog => {
-            "a add · / search · x type · c add to library · e rename · u set cover · i open cover · m edit details · z remove details · D delete media · q quit"
-        }
+    let (help_first, help_second, help_third) = match app.view {
+        View::Dashboard => ("g random pick · Tab / 1–7 switch views", "", "q quit"),
+        View::Catalog => (
+            "x type · h status · F favorites · l membership · o sort · O order · / search",
+            "a add · c/d collection · e rename · m metadata · u cover · s status",
+            "C complete · P plan · f favorite · +/- · p/t/r progress · v score · n notes · b dates · X clear",
+        ),
     };
     let footer = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Length(1), Constraint::Length(1)])
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Length(1),
+        ])
         .split(areas[2]);
     frame.render_widget(
-        Paragraph::new(help).style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(help_first).style(Style::default().fg(Color::DarkGray)),
         footer[0],
     );
     frame.render_widget(
-        Paragraph::new(app.message.as_str()).style(Style::default().fg(Color::Yellow)),
+        Paragraph::new(help_second).style(Style::default().fg(Color::DarkGray)),
         footer[1],
+    );
+    frame.render_widget(
+        Paragraph::new(help_third).style(Style::default().fg(Color::DarkGray)),
+        footer[2],
+    );
+    frame.render_widget(
+        Paragraph::new(app.message.as_str()).style(Style::default().fg(Color::Yellow)),
+        footer[3],
     );
     if let Some(prompt) = &app.prompt {
         let (label, hint) = match prompt {
@@ -787,7 +907,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             Prompt::AddTitle(_) => ("Title", "enter a title"),
             Prompt::AddYear { .. } => ("Release year", "enter a year or leave empty"),
             Prompt::Rename { .. } => ("Rename media", "enter the new title"),
-            Prompt::Cover { .. } => ("Cover photo", "enter an image file path or URL; empty keeps the current cover"),
+            Prompt::Cover { .. } => (
+                "Cover photo",
+                "enter an image file path or URL; empty keeps the current cover",
+            ),
             Prompt::Metadata { media_type, .. } => (
                 "Media details",
                 match media_type.as_str() {
@@ -798,7 +921,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     _ => "no details",
                 },
             ),
-            Prompt::ClearLibrary => ("Clear library?", "type CLEAR to remove every library entry"),
+            Prompt::ClearLibrary => (
+                "Clear collection?",
+                "type CLEAR to remove every collection entry",
+            ),
             Prompt::Progress => ("Current progress", "enter a number"),
             Prompt::Total => ("Total progress", "enter a number or leave empty to clear"),
             Prompt::Score => ("Score", "0–10, empty clears the score"),
@@ -914,42 +1040,65 @@ fn draw_dashboard(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     );
 }
 
-fn draw_library(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let selected = app.selected_library();
-    let rows = app.library.iter().enumerate().map(|(index, item)| {
-        let progress = match (item.total_progress, item.progress_unit.as_deref()) {
-            (Some(total), Some(unit)) => format!("{}/{} {}", item.progress, total, unit),
-            (_, Some(unit)) => format!("{} {}", item.progress, unit),
-            _ => format!("{}", item.progress),
-        };
-        let score = item
-            .score
-            .map(|s| format!("{s:.1}"))
-            .unwrap_or_else(|| "—".into());
-        let favorite = if item.is_favorite { "★" } else { "" };
-        let style = if index == app.selected {
-            Style::default().fg(Color::Black).bg(Color::Cyan)
-        } else {
-            Style::default()
-        };
-        Row::new(vec![
-            Cell::from(item.title.clone()),
-            Cell::from(item.media_type.clone()),
-            Cell::from(item.status.replace('_', " ")),
-            Cell::from(progress),
-            Cell::from(score),
-            Cell::from(favorite),
-        ])
-        .style(style)
-    });
+fn draw_catalog(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let library_by_id: HashMap<_, _> = app
+        .library
+        .iter()
+        .map(|item| (item.media_id, item))
+        .collect();
+    let rows = app
+        .catalog
+        .iter()
+        .enumerate()
+        .map(|(index, (id, kind, title, _year))| {
+            let library_item = library_by_id.get(id).copied();
+            let status = library_item
+                .map(|item| item.status.replace('_', " "))
+                .unwrap_or_else(|| "Available".into());
+            let progress = library_item
+                .map(|item| {
+                    format!(
+                        "{}{}",
+                        item.progress,
+                        item.progress_unit
+                            .as_deref()
+                            .map(|unit| format!(" {unit}"))
+                            .unwrap_or_default()
+                    )
+                })
+                .unwrap_or_default();
+            let score = library_item
+                .and_then(|item| item.score)
+                .map(|score| format!("{score:.1}"))
+                .unwrap_or_default();
+            let favorite = if library_item.is_some_and(|item| item.is_favorite) {
+                "★"
+            } else {
+                ""
+            };
+            let style = if index == app.selected {
+                Style::default().fg(Color::Black).bg(Color::Cyan)
+            } else {
+                Style::default()
+            };
+            Row::new(vec![
+                Cell::from(title.clone()),
+                Cell::from(kind.clone()),
+                Cell::from(status),
+                Cell::from(progress),
+                Cell::from(score),
+                Cell::from(favorite),
+            ])
+            .style(style)
+        });
     let table = Table::new(
         rows,
         [
-            Constraint::Percentage(36),
-            Constraint::Length(9),
-            Constraint::Percentage(19),
+            Constraint::Percentage(38),
+            Constraint::Length(8),
+            Constraint::Percentage(20),
             Constraint::Percentage(18),
-            Constraint::Length(7),
+            Constraint::Length(6),
             Constraint::Length(3),
         ],
     )
@@ -960,10 +1109,27 @@ fn draw_library(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     .block(
         Block::default()
             .title(format!(
-                " Library · {} items · {} sort{} ",
-                app.library.len(),
-                app.sort_by,
-                if app.descending { " ↓" } else { " ↑" }
+                " All · {} · {} · {} · {} · {} · {} items ",
+                app.catalog_type.as_deref().unwrap_or("all types"),
+                match app.catalog_availability {
+                    Some(true) => "in library",
+                    Some(false) => "available",
+                    None => "all media",
+                },
+                app.catalog_status_filter
+                    .as_deref()
+                    .unwrap_or("all statuses"),
+                if app.catalog_favorites_only {
+                    "favorites"
+                } else {
+                    match app.catalog_sort_by.as_str() {
+                        "updated" => "recent",
+                        "year" => "year",
+                        field => field,
+                    }
+                },
+                if app.catalog_descending { "↓" } else { "↑" },
+                app.catalog.len()
             ))
             .borders(Borders::ALL),
     );
@@ -971,98 +1137,122 @@ fn draw_library(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
         .split(area);
-    frame.render_widget(table, columns[0]);
-    let detail = selected.map(|item| {
-        let stored = app.backend.database.get_library_item(item.library_id).ok().flatten().unwrap_or(item.clone());
-        let completion = app.backend.database.get_completion_percentage(item.library_id).ok().flatten().map(|n| format!("{n}%")).unwrap_or_else(|| "—".into());
-        format!("{}\n{} · {}\n\nProgress: {} / {} {}\nComplete: {}\nScore: {}\nFavorite: {}\nNotes: {}",
-            stored.title, stored.media_type, stored.status.replace('_', " "), stored.progress,
-            stored.total_progress.map(|n| n.to_string()).unwrap_or_else(|| "?".into()),
-            stored.progress_unit.as_deref().unwrap_or(""), completion,
-            stored.score.map(|n| format!("{n:.1}")).unwrap_or_else(|| "—".into()),
-            if stored.is_favorite { "yes" } else { "no" }, stored.notes.as_deref().unwrap_or("—"))
-    }).unwrap_or_else(|| "Select an item to see its details".into());
-    frame.render_widget(
-        Paragraph::new(detail).wrap(Wrap { trim: true }).block(
-            Block::default()
-                .title(" Selected item ")
-                .borders(Borders::ALL),
-        ),
-        columns[1],
-    );
-}
-
-fn draw_catalog(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
-    let rows = app
-        .catalog
-        .iter()
-        .enumerate()
-        .map(|(index, (id, kind, title))| {
-            let in_library = app.backend.database.is_in_library(*id).unwrap_or(false);
-            let style = if index == app.selected {
-                Style::default().fg(Color::Black).bg(Color::Cyan)
-            } else {
-                Style::default()
-            };
-            Row::new(vec![
-                Cell::from(title.clone()),
-                Cell::from(kind.clone()),
-                Cell::from(if in_library {
-                    "In library"
-                } else {
-                    "Available"
-                }),
-            ])
-            .style(style)
-        });
-    let table = Table::new(
-        rows,
-        [
-            Constraint::Percentage(60),
-            Constraint::Percentage(20),
-            Constraint::Percentage(20),
-        ],
-    )
-    .header(
-        Row::new(["Title", "Type", "Library"]).style(Style::default().add_modifier(Modifier::BOLD)),
-    )
-    .block(
-        Block::default()
-            .title(format!(" Media catalog · {} items ", app.catalog.len()))
-            .borders(Borders::ALL),
-    );
-    let columns = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
-        .split(area);
-    frame.render_widget(table, columns[0]);
+    let mut table_state = TableState::default();
+    table_state.select(Some(app.selected));
+    frame.render_stateful_widget(table, columns[0], &mut table_state);
     let details = app
         .selected_catalog()
         .map(|(id, kind, title)| {
-            let in_library = app.backend.database.is_in_library(id).unwrap_or(false);
-            let info = match kind.as_str() {
-                "anime" => format!("{:?}", app.backend.database.get_anime(id).ok().flatten()),
-                "manga" => format!("{:?}", app.backend.database.get_manga(id).ok().flatten()),
-                "novel" => format!("{:?}", app.backend.database.get_novel(id).ok().flatten()),
-                "game" => format!("{:?}", app.backend.database.get_game(id).ok().flatten()),
-                _ => "No extra details".into(),
-            };
-            let exists = app.backend.database.media_exists(id).unwrap_or(false);
+            let media = app.backend.database.get_media(id).ok().flatten();
+            let (year, description) = media
+                .map(|(_, _, description, year, _)| {
+                    (
+                        year.map(|year| year.to_string())
+                            .unwrap_or_else(|| "—".into()),
+                        description.unwrap_or_else(|| "—".into()),
+                    )
+                })
+                .unwrap_or_else(|| ("—".into(), "—".into()));
+            let info = format_media_details(&app.backend.database, id, &kind);
+            let library_info = app
+                .library
+                .iter()
+                .find(|item| item.media_id == id)
+                .map(|item| {
+                    format!(
+                        "\n\nLibrary\nStatus: {}\nProgress: {} / {} {}\nScore: {}\nFavorite: {}\nNotes: {}",
+                        item.status.replace('_', " "),
+                        item.progress,
+                        item.total_progress
+                            .map(|value| value.to_string())
+                            .unwrap_or_else(|| "?".into()),
+                        item.progress_unit.as_deref().unwrap_or(""),
+                        item.score
+                            .map(|value| format!("{value:.1}"))
+                            .unwrap_or_else(|| "—".into()),
+                        if item.is_favorite { "yes" } else { "no" },
+                        item.notes.as_deref().unwrap_or("—")
+                    )
+                })
+                .unwrap_or_else(|| "\n\nNot in your library".into());
             format!(
-                "{title}\nType: {kind}\nExists: {}\nIn library: {}\n\nDetails\n{info}",
-                if exists { "yes" } else { "no" },
-                if in_library { "yes" } else { "no" }
+                "{title}\nType: {kind} · Year: {year}\n\n{description}\n\n{info}{library_info}"
             )
         })
         .unwrap_or_else(|| "Select media to see its details".into());
+    let side = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(columns[1]);
     frame.render_widget(
         Paragraph::new(details).wrap(Wrap { trim: true }).block(
             Block::default()
                 .title(" Media details ")
                 .borders(Borders::ALL),
         ),
-        columns[1],
+        side[0],
     );
+    let has_cover = app
+        .selected_catalog()
+        .and_then(|(id, _, _)| app.backend.database.get_media(id).ok().flatten())
+        .and_then(|(_, _, _, _, cover)| cover)
+        .is_some();
+    frame.render_widget(
+        Paragraph::new(if has_cover { "" } else { "No cover set" })
+            .block(Block::default().title(" Cover ").borders(Borders::ALL)),
+        side[1],
+    );
+}
+
+fn format_media_details(db: &backend::database::Database, media_id: i64, kind: &str) -> String {
+    match kind {
+        "anime" => match db.get_anime(media_id).ok().flatten() {
+            Some((episodes, duration, season)) => format!(
+                "Anime details\nEpisodes: {}\nEpisode length: {} min\nSeason: {}",
+                episodes
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                duration
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                season.unwrap_or_else(|| "—".into())
+            ),
+            None => "Anime details\nNo details saved".into(),
+        },
+        "manga" => match db.get_manga(media_id).ok().flatten() {
+            Some((chapters, volumes, status)) => format!(
+                "Manga details\nChapters: {}\nVolumes: {}\nPublication: {}",
+                chapters
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                volumes.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
+                status.unwrap_or_else(|| "—".into())
+            ),
+            None => "Manga details\nNo details saved".into(),
+        },
+        "novel" => match db.get_novel(media_id).ok().flatten() {
+            Some((format, chapters, volumes, pages)) => format!(
+                "Novel details\nFormat: {}\nChapters: {}\nVolumes: {}\nPages: {}",
+                format.unwrap_or_else(|| "—".into()),
+                chapters
+                    .map(|n| n.to_string())
+                    .unwrap_or_else(|| "—".into()),
+                volumes.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
+                pages.map(|n| n.to_string()).unwrap_or_else(|| "—".into())
+            ),
+            None => "Novel details\nNo details saved".into(),
+        },
+        "game" => match db.get_game(media_id).ok().flatten() {
+            Some((developer, platform, mode)) => format!(
+                "Game details\nDeveloper: {}\nPlatform: {}\nMode: {}",
+                developer.unwrap_or_else(|| "—".into()),
+                platform.unwrap_or_else(|| "—".into()),
+                mode.unwrap_or_else(|| "—".into())
+            ),
+            None => "Game details\nNo details saved".into(),
+        },
+        _ => "No type-specific details".into(),
+    }
 }
 
 fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
@@ -1082,6 +1272,190 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
             Constraint::Min(0),
         ])
         .split(vertical[1])[1]
+}
+
+fn render_selected_cover(
+    app: &mut App,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> io::Result<()> {
+    let selected_cover = if app.view == View::Catalog && app.prompt.is_none() {
+        app.selected_catalog().and_then(|(id, _, _)| {
+            app.backend
+                .database
+                .get_media(id)
+                .ok()
+                .flatten()
+                .and_then(|(_, _, _, _, cover)| cover.map(|cover| (id, cover)))
+        })
+    } else {
+        None
+    };
+    let size = terminal.size()?;
+    let image_area = cover_image_area(Rect {
+        x: 0,
+        y: 0,
+        width: size.width,
+        height: size.height,
+    });
+    let identity = selected_cover
+        .as_ref()
+        .map(|(id, cover)| (*id, cover.clone(), image_area));
+    let rendered_identity = app
+        .rendered_cover
+        .as_ref()
+        .map(|(id, source, _, area)| (*id, source.clone(), *area));
+    if identity == rendered_identity {
+        return Ok(());
+    }
+
+    if app.rendered_cover.take().is_some() {
+        clear_kitty_cover();
+    }
+    let Some((id, cover, area)) = identity else {
+        return Ok(());
+    };
+    if area.width <= 2 || area.height <= 2 {
+        return Ok(());
+    }
+    if app.failed_covers.contains_key(&cover) {
+        return Ok(());
+    }
+
+    let image_path = if cover.starts_with("https://") || cover.starts_with("http://") {
+        let cached = match app.backend.image_cache.path_for(&cover) {
+            Ok(path) => path,
+            Err(error) => {
+                app.message = format!("Could not access cover cache: {error}");
+                return Ok(());
+            }
+        };
+        if !cached.is_file() {
+            if app.failed_covers.contains_key(&cover) {
+                return Ok(());
+            }
+            if app.pending_covers.insert(cover.clone()) {
+                let sender = app.cover_fetch_tx.clone();
+                let url = cover.clone();
+                std::thread::spawn(move || {
+                    let result = backend::image_cache::ImageCache.get_or_fetch(&url);
+                    let _ = sender.send(CoverFetchResult {
+                        media_id: id,
+                        url,
+                        result,
+                    });
+                });
+                app.message = "Fetching cover in background…".into();
+            }
+            return Ok(());
+        }
+        cached
+    } else {
+        PathBuf::from(&cover)
+    };
+
+    let dimensions = window_size()?;
+    let place = format!(
+        "{}x{}@{}x{}",
+        area.width.saturating_sub(2),
+        area.height.saturating_sub(2),
+        area.x + 1,
+        area.y + 1
+    );
+    let window = format!(
+        "{},{},{},{}",
+        dimensions.columns, dimensions.rows, dimensions.width, dimensions.height
+    );
+    let status = std::process::Command::new("kitten")
+        .args([
+            "icat",
+            "--stdin=no",
+            "--transfer-mode=stream",
+            "--use-window-size",
+            &window,
+            "--place",
+            &place,
+        ])
+        .arg(&image_path)
+        .status();
+    match status {
+        Ok(status) if status.success() => {
+            app.rendered_cover = Some((id, cover, image_path, area));
+        }
+        Ok(_) => {
+            let message = "Kitty could not render this cover".to_owned();
+            app.failed_covers.insert(cover, message.clone());
+            app.message = message;
+        }
+        Err(error) => {
+            let message = format!("Kitty preview unavailable: {error}");
+            app.failed_covers.insert(cover, message.clone());
+            app.message = message;
+        }
+    }
+    Ok(())
+}
+
+fn poll_cover_fetches(app: &mut App) {
+    loop {
+        match app.cover_fetch_rx.try_recv() {
+            Ok(fetched) => {
+                app.pending_covers.remove(&fetched.url);
+                let still_selected = app
+                    .selected_catalog()
+                    .is_some_and(|(id, _, _)| id == fetched.media_id)
+                    && app
+                        .backend
+                        .database
+                        .get_media(fetched.media_id)
+                        .ok()
+                        .flatten()
+                        .is_some_and(|(_, _, _, _, cover)| {
+                            cover.as_deref() == Some(fetched.url.as_str())
+                        });
+                match fetched.result {
+                    Ok(_) => {
+                        app.failed_covers.remove(&fetched.url);
+                        if still_selected {
+                            app.message = "Cover cached".into();
+                        }
+                    }
+                    Err(error) => {
+                        let message = error.to_string();
+                        app.failed_covers
+                            .insert(fetched.url.clone(), message.clone());
+                        if still_selected {
+                            app.message = format!("Could not fetch cover: {message}");
+                        }
+                    }
+                }
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
+}
+
+fn clear_kitty_cover() {
+    let _ = std::process::Command::new("kitten")
+        .args(["icat", "--clear", "--stdin=no"])
+        .status();
+}
+
+fn cover_image_area(size: Rect) -> Rect {
+    let body = Rect {
+        x: 0,
+        y: 3,
+        width: size.width,
+        height: size.height.saturating_sub(7),
+    };
+    let columns = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
+        .split(body);
+    let side = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
+        .split(columns[1]);
+    side[1]
 }
 
 fn nonempty(value: &str) -> Option<&str> {
