@@ -18,6 +18,23 @@ pub fn init_database() -> Connection {
         Err(err) => panic!("err: {}", err),
     };
 
+    // Add AniList URL fields to databases created by older versions.
+    for (table, column) in [("anime", "anilist_url"), ("manga", "anilist_url")] {
+        let exists: bool = database
+            .prepare(&format!("PRAGMA table_info({table})"))
+            .and_then(|mut statement| {
+                statement.query_map([], |row| row.get::<_, String>(1))?.collect::<rusqlite::Result<Vec<_>>>()
+            })
+            .expect("inspect database columns")
+            .iter()
+            .any(|name| name == column);
+        if !exists {
+            database
+                .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))
+                .expect("add AniList URL column");
+        }
+    }
+
     database
 }
 
@@ -50,7 +67,8 @@ CREATE TABLE IF NOT EXISTS anime (
 
     total_episodes INTEGER,
     episode_duration INTEGER,
-    season TEXT
+    season TEXT,
+    anilist_url TEXT
 );
 
 -- Manga
@@ -60,7 +78,8 @@ CREATE TABLE IF NOT EXISTS manga (
 
     total_chapters REAL,
     total_volumes INTEGER,
-    publication_status TEXT
+    publication_status TEXT,
+    anilist_url TEXT
 );
 
 -- Novel

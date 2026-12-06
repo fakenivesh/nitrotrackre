@@ -102,8 +102,8 @@ The schema has a common `media` table, optional type-specific detail tables, and
 | Table | Purpose | Important fields and rules |
 | --- | --- | --- |
 | `media` | Catalog item common fields | `id`, constrained `type`, required `title`, optional `description`, `release_year`, `cover_url` |
-| `anime` | Anime metadata | `media_id` primary/foreign key, `total_episodes`, `episode_duration`, `season` |
-| `manga` | Manga metadata | `media_id` primary/foreign key, `total_chapters`, `total_volumes`, `publication_status` |
+| `anime` | Anime metadata | `media_id` primary/foreign key, `total_episodes`, `episode_duration`, `season`, optional `anilist_url` |
+| `manga` | Manga metadata | `media_id` primary/foreign key, `total_chapters`, `total_volumes`, `publication_status`, optional `anilist_url` |
 | `novel` | Novel metadata | `media_id` primary/foreign key, `novel_format`, `total_chapters`, `total_volumes`, `total_pages` |
 | `game` | Game metadata | `media_id` primary/foreign key, `developer`, `platform`, `game_mode` |
 | `library` | A user's tracking entry for catalog media | status, score, progress and unit, total, dates, favorite, notes, `updated_at` |

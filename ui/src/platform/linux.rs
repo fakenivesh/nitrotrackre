@@ -446,7 +446,7 @@ impl App {
     }
 
     fn update_metadata(&self, media_id: i64, media_type: &str, input: &str) -> String {
-        let fields: Vec<_> = input.splitn(4, ',').map(str::trim).collect();
+        let fields: Vec<_> = input.splitn(5, ',').map(str::trim).collect();
         let optional = |index: usize| fields.get(index).filter(|value| !value.is_empty()).copied();
         let db = &self.backend.database;
         let result = match media_type {
@@ -460,12 +460,13 @@ impl App {
                     Err(_) => return "Episode duration must be a number".into(),
                 };
                 let season = optional(2);
-                db.update_anime(media_id, episodes, duration, season)
+                let anilist_url = optional(3);
+                db.update_anime(media_id, episodes, duration, season, anilist_url)
                     .and_then(|updated| {
                         if updated {
                             Ok(())
                         } else {
-                            db.add_anime(media_id, episodes, duration, season)
+                            db.add_anime(media_id, episodes, duration, season, anilist_url)
                         }
                     })
             }
@@ -479,12 +480,13 @@ impl App {
                     Err(_) => return "Volumes must be a number".into(),
                 };
                 let status = optional(2);
-                db.update_manga(media_id, chapters, volumes, status)
+                let anilist_url = optional(3);
+                db.update_manga(media_id, chapters, volumes, status, anilist_url)
                     .and_then(|updated| {
                         if updated {
                             Ok(())
                         } else {
-                            db.add_manga(media_id, chapters, volumes, status)
+                            db.add_manga(media_id, chapters, volumes, status, anilist_url)
                         }
                     })
             }
@@ -543,8 +545,8 @@ impl App {
             .add_media(media_type, title, None, year, None)
             .map_err(|e| e.to_string())?;
         match media_type {
-            "anime" => self.backend.database.add_anime(id, None, None, None),
-            "manga" => self.backend.database.add_manga(id, None, None, None),
+            "anime" => self.backend.database.add_anime(id, None, None, None, None),
+            "manga" => self.backend.database.add_manga(id, None, None, None, None),
             "novel" => self.backend.database.add_novel(id, None, None, None, None),
             "game" => self.backend.database.add_game(id, None, None, None),
             _ => Ok(()),
@@ -914,8 +916,8 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             Prompt::Metadata { media_type, .. } => (
                 "Media details",
                 match media_type.as_str() {
-                    "anime" => "episodes,duration,season",
-                    "manga" => "chapters,volumes,status",
+                    "anime" => "episodes,duration,season,AniList URL",
+                    "manga" => "chapters,volumes,status,AniList URL",
                     "novel" => "format,chapters,volumes,pages",
                     "game" => "developer,platform,mode",
                     _ => "no details",
@@ -1207,26 +1209,28 @@ fn draw_catalog(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
 fn format_media_details(db: &backend::database::Database, media_id: i64, kind: &str) -> String {
     match kind {
         "anime" => match db.get_anime(media_id).ok().flatten() {
-            Some((episodes, duration, season)) => format!(
-                "Anime details\nEpisodes: {}\nEpisode length: {} min\nSeason: {}",
+            Some((episodes, duration, season, anilist_url)) => format!(
+                "Anime details\nEpisodes: {}\nEpisode length: {} min\nSeason: {}\nAniList: {}",
                 episodes
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "—".into()),
                 duration
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "—".into()),
-                season.unwrap_or_else(|| "—".into())
+                season.unwrap_or_else(|| "—".into()),
+                anilist_url.unwrap_or_else(|| "—".into())
             ),
             None => "Anime details\nNo details saved".into(),
         },
         "manga" => match db.get_manga(media_id).ok().flatten() {
-            Some((chapters, volumes, status)) => format!(
-                "Manga details\nChapters: {}\nVolumes: {}\nPublication: {}",
+            Some((chapters, volumes, status, anilist_url)) => format!(
+                "Manga details\nChapters: {}\nVolumes: {}\nPublication: {}\nAniList: {}",
                 chapters
                     .map(|n| n.to_string())
                     .unwrap_or_else(|| "—".into()),
                 volumes.map(|n| n.to_string()).unwrap_or_else(|| "—".into()),
-                status.unwrap_or_else(|| "—".into())
+                status.unwrap_or_else(|| "—".into()),
+                anilist_url.unwrap_or_else(|| "—".into())
             ),
             None => "Manga details\nNo details saved".into(),
         },

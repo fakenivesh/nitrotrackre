@@ -131,8 +131,9 @@ impl Database {
         total_episodes: Option<i64>,
         episode_duration: Option<i64>,
         season: Option<&str>,
+        anilist_url: Option<&str>,
     ) -> Result<()> {
-        self.database.execute("INSERT INTO anime (media_id, total_episodes, episode_duration, season) VALUES (?1, ?2, ?3, ?4)", params![media_id, total_episodes, episode_duration, season])?;
+        self.database.execute("INSERT INTO anime (media_id, total_episodes, episode_duration, season, anilist_url) VALUES (?1, ?2, ?3, ?4, ?5)", params![media_id, total_episodes, episode_duration, season, anilist_url])?;
         Ok(())
     }
     pub fn update_anime(
@@ -141,21 +142,22 @@ impl Database {
         total_episodes: Option<i64>,
         episode_duration: Option<i64>,
         season: Option<&str>,
+        anilist_url: Option<&str>,
     ) -> Result<bool> {
         Ok(self.database.execute(
-            "UPDATE anime SET total_episodes=?1, episode_duration=?2, season=?3 WHERE media_id=?4",
-            params![total_episodes, episode_duration, season, media_id],
+            "UPDATE anime SET total_episodes=?1, episode_duration=?2, season=?3, anilist_url=?4 WHERE media_id=?5",
+            params![total_episodes, episode_duration, season, anilist_url, media_id],
         )? > 0)
     }
     pub fn get_anime(
         &self,
         media_id: i64,
-    ) -> Result<Option<(Option<i64>, Option<i64>, Option<String>)>> {
+    ) -> Result<Option<(Option<i64>, Option<i64>, Option<String>, Option<String>)>> {
         self.database
             .query_row(
-                "SELECT total_episodes, episode_duration, season FROM anime WHERE media_id=?1",
+                "SELECT total_episodes, episode_duration, season, anilist_url FROM anime WHERE media_id=?1",
                 [media_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
             )
             .optional()
     }
@@ -172,8 +174,9 @@ impl Database {
         total_chapters: Option<f64>,
         total_volumes: Option<i64>,
         publication_status: Option<&str>,
+        anilist_url: Option<&str>,
     ) -> Result<()> {
-        self.database.execute("INSERT INTO manga (media_id, total_chapters, total_volumes, publication_status) VALUES (?1, ?2, ?3, ?4)", params![media_id, total_chapters, total_volumes, publication_status])?;
+        self.database.execute("INSERT INTO manga (media_id, total_chapters, total_volumes, publication_status, anilist_url) VALUES (?1, ?2, ?3, ?4, ?5)", params![media_id, total_chapters, total_volumes, publication_status, anilist_url])?;
         Ok(())
     }
     pub fn update_manga(
@@ -182,14 +185,15 @@ impl Database {
         total_chapters: Option<f64>,
         total_volumes: Option<i64>,
         publication_status: Option<&str>,
+        anilist_url: Option<&str>,
     ) -> Result<bool> {
-        Ok(self.database.execute("UPDATE manga SET total_chapters=?1, total_volumes=?2, publication_status=?3 WHERE media_id=?4", params![total_chapters, total_volumes, publication_status, media_id])? > 0)
+        Ok(self.database.execute("UPDATE manga SET total_chapters=?1, total_volumes=?2, publication_status=?3, anilist_url=?4 WHERE media_id=?5", params![total_chapters, total_volumes, publication_status, anilist_url, media_id])? > 0)
     }
     pub fn get_manga(
         &self,
         media_id: i64,
-    ) -> Result<Option<(Option<f64>, Option<i64>, Option<String>)>> {
-        self.database.query_row("SELECT total_chapters, total_volumes, publication_status FROM manga WHERE media_id=?1", [media_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional()
+    ) -> Result<Option<(Option<f64>, Option<i64>, Option<String>, Option<String>)>> {
+        self.database.query_row("SELECT total_chapters, total_volumes, publication_status, anilist_url FROM manga WHERE media_id=?1", [media_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))).optional()
     }
     pub fn delete_manga(&self, media_id: i64) -> Result<bool> {
         Ok(self
