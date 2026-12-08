@@ -141,16 +141,69 @@ impl Database {
         self.database.query_row("SELECT value FROM app_settings WHERE key=?1", [key], |r| r.get(0)).optional()
     }
 
-    pub fn get_anilist_sync_entries(&self) -> Result<Vec<AniListSyncEntry>> {
-        let mut statement = self.database.prepare("SELECT m.id, m.type, COALESCE(a.anilist_url, g.anilist_url), l.status, l.score, l.progress FROM library l JOIN media m ON m.id=l.media_id LEFT JOIN anime a ON m.type='anime' AND a.media_id=m.id LEFT JOIN manga g ON m.type='manga' AND g.media_id=m.id WHERE m.type IN ('anime','manga') ORDER BY m.title COLLATE NOCASE")?;
-        let rows = statement.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<f64>>(4)?, r.get::<_, f64>(5)?)))?;
+    fn query_anilist_sync_entries(&self, where_clause: &str) -> Result<Vec<AniListSyncEntry>> {
+        let sql = format!(
+            "SELECT m.id, m.type, COALESCE(a.anilist_url, g.anilist_url), l.status, l.score, l.progress
+             FROM library l
+             JOIN media m ON m.id=l.media_id
+             LEFT JOIN anime a ON m.type='anime' AND a.media_id=m.id
+             LEFT JOIN manga g ON m.type='manga' AND g.media_id=m.id
+             WHERE m.type IN ('anime','manga') {where_clause}
+             ORDER BY m.title COLLATE NOCASE"
+        );
+        let mut statement = self.database.prepare(&sql)?;
+        let rows = statement.query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<f64>>(4)?,
+                r.get::<_, f64>(5)?,
+            ))
+        })?;
         let mut result = Vec::new();
         for row in rows {
             let (media_id, media_type, url, status, score, progress) = row?;
-            let Some(anilist_id) = url.as_deref().and_then(|url| url.trim_end_matches('/').rsplit('/').next()).and_then(|id| id.parse::<i64>().ok()) else { continue };
-            result.push(AniListSyncEntry { media_id, media_type, anilist_id, status, score, progress });
+            let Some(anilist_id) = url
+                .as_deref()
+                .and_then(|url| url.trim_end_matches('/').rsplit('/').next())
+                .and_then(|id| id.parse::<i64>().ok())
+            else {
+                continue;
+            };
+            result.push(AniListSyncEntry {
+                media_id,
+                media_type,
+                anilist_id,
+                status,
+                score,
+                progress,
+            });
         }
         Ok(result)
+    }
+
+    pub fn get_anilist_sync_entries(&self) -> Result<Vec<AniListSyncEntry>> {
+        self.query_anilist_sync_entries("")
+    }
+
+    pub fn get_dirty_anilist_sync_entries(&self) -> Result<Vec<AniListSyncEntry>> {
+        self.query_anilist_sync_entries("AND l.anilist_dirty = 1")
+    }
+
+    pub fn get_anilist_sync_entry(&self, media_id: i64) -> Result<Option<AniListSyncEntry>> {
+        Ok(self
+            .query_anilist_sync_entries(&format!("AND m.id = {media_id}"))?
+            .into_iter()
+            .next())
+    }
+
+    pub fn mark_anilist_synced(&self, media_id: i64) -> Result<bool> {
+        Ok(self
+            .database
+            .execute("UPDATE library SET anilist_dirty=0 WHERE media_id=?1", [media_id])?
+            > 0)
     }
 
     /// Insert or refresh a local anime/manga and its personal library entry.
@@ -189,6 +242,7 @@ impl Database {
         self.update_score(library_id, entry.score)?;
         let (_, old_total, old_unit) = self.get_progress(library_id)?.unwrap_or((0.0, None, None));
         self.update_progress(library_id, entry.progress, entry.total.or(old_total), old_unit.as_deref().unwrap_or(if entry.media_type == "anime" { "episodes" } else { "chapters" }))?;
+        self.mark_anilist_synced(media_id)?;
         Ok(())
     }
 
@@ -246,10 +300,14 @@ impl Database {
         season: Option<&str>,
         anilist_url: Option<&str>,
     ) -> Result<bool> {
-        Ok(self.database.execute(
+        let updated = self.database.execute(
             "UPDATE anime SET total_episodes=?1, episode_duration=?2, season=?3, anilist_url=?4 WHERE media_id=?5",
             params![total_episodes, episode_duration, season, anilist_url, media_id],
-        )? > 0)
+        )? > 0;
+        if updated && anilist_url.is_some() {
+            let _ = self.database.execute("UPDATE library SET anilist_dirty=1 WHERE media_id=?1", [media_id]);
+        }
+        Ok(updated)
     }
     pub fn get_anime(
         &self,
@@ -289,7 +347,11 @@ impl Database {
         publication_status: Option<&str>,
         anilist_url: Option<&str>,
     ) -> Result<bool> {
-        Ok(self.database.execute("UPDATE manga SET total_chapters=?1, total_volumes=?2, publication_status=?3, anilist_url=?4 WHERE media_id=?5", params![total_chapters, total_volumes, publication_status, anilist_url, media_id])? > 0)
+        let updated = self.database.execute("UPDATE manga SET total_chapters=?1, total_volumes=?2, publication_status=?3, anilist_url=?4 WHERE media_id=?5", params![total_chapters, total_volumes, publication_status, anilist_url, media_id])? > 0;
+        if updated && anilist_url.is_some() {
+            let _ = self.database.execute("UPDATE library SET anilist_dirty=1 WHERE media_id=?1", [media_id]);
+        }
+        Ok(updated)
     }
     pub fn get_manga(
         &self,
@@ -387,7 +449,7 @@ impl Database {
 
     pub fn add_to_library(&self, media_id: i64) -> Result<i64> {
         self.database
-            .execute("INSERT INTO library (media_id) VALUES (?1)", [media_id])?;
+            .execute("INSERT INTO library (media_id, anilist_dirty) VALUES (?1, 1)", [media_id])?;
         Ok(self.database.last_insert_rowid())
     }
     pub fn remove_from_library(&self, library_id: i64) -> Result<bool> {
@@ -439,13 +501,13 @@ impl Database {
 
     pub fn update_status(&self, library_id: i64, status: &str) -> Result<bool> {
         Ok(self.database.execute(
-            "UPDATE library SET status=?1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+            "UPDATE library SET status=?1, anilist_dirty=1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
             params![status, library_id],
         )? > 0)
     }
     pub fn update_score(&self, library_id: i64, score: Option<f64>) -> Result<bool> {
         Ok(self.database.execute(
-            "UPDATE library SET score=?1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
+            "UPDATE library SET score=?1, anilist_dirty=1, updated_at=CURRENT_TIMESTAMP WHERE id=?2",
             params![score, library_id],
         )? > 0)
     }
@@ -480,13 +542,13 @@ impl Database {
         total_progress: Option<f64>,
         progress_unit: &str,
     ) -> Result<bool> {
-        Ok(self.database.execute("UPDATE library SET progress=?1, total_progress=?2, progress_unit=?3, updated_at=CURRENT_TIMESTAMP WHERE id=?4", params![progress.max(0.0), total_progress, progress_unit, library_id])? > 0)
+        Ok(self.database.execute("UPDATE library SET progress=?1, total_progress=?2, progress_unit=?3, anilist_dirty=1, updated_at=CURRENT_TIMESTAMP WHERE id=?4", params![progress.max(0.0), total_progress, progress_unit, library_id])? > 0)
     }
     pub fn increment_progress(&self, library_id: i64, amount: f64) -> Result<bool> {
-        Ok(self.database.execute("UPDATE library SET progress=MAX(0, progress + ?1), updated_at=CURRENT_TIMESTAMP WHERE id=?2", params![amount.max(0.0), library_id])? > 0)
+        Ok(self.database.execute("UPDATE library SET progress=MAX(0, progress + ?1), anilist_dirty=1, updated_at=CURRENT_TIMESTAMP WHERE id=?2", params![amount.max(0.0), library_id])? > 0)
     }
     pub fn decrement_progress(&self, library_id: i64, amount: f64) -> Result<bool> {
-        Ok(self.database.execute("UPDATE library SET progress=MAX(0, progress - ?1), updated_at=CURRENT_TIMESTAMP WHERE id=?2", params![amount.max(0.0), library_id])? > 0)
+        Ok(self.database.execute("UPDATE library SET progress=MAX(0, progress - ?1), anilist_dirty=1, updated_at=CURRENT_TIMESTAMP WHERE id=?2", params![amount.max(0.0), library_id])? > 0)
     }
     pub fn reset_progress(&self, library_id: i64) -> Result<bool> {
         self.update_progress(library_id, 0.0, None, "")
@@ -510,7 +572,7 @@ impl Database {
         )? > 0)
     }
     pub fn mark_completed(&self, library_id: i64) -> Result<bool> {
-        Ok(self.database.execute("UPDATE library SET progress=COALESCE(total_progress, progress), status='completed', finish_date=DATE('now'), updated_at=CURRENT_TIMESTAMP WHERE id=?1", [library_id])? > 0)
+        Ok(self.database.execute("UPDATE library SET progress=COALESCE(total_progress, progress), status='completed', finish_date=DATE('now'), anilist_dirty=1, updated_at=CURRENT_TIMESTAMP WHERE id=?1", [library_id])? > 0)
     }
     pub fn mark_as_planned(&self, library_id: i64) -> Result<bool> {
         self.update_status(library_id, "planned")
@@ -778,5 +840,41 @@ impl Database {
     }
     pub fn get_random_media(&self) -> Result<Option<LibraryItem>> {
         self.database.query_row("SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id ORDER BY RANDOM() LIMIT 1", [], Self::library_item_from_row).optional()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dirty_anilist_tracking_filters_and_clears() {
+        let db = Database::init_at(":memory:");
+        db.sync_anilist_entry(&crate::anilist::AniListEntry {
+            media_id: 151807,
+            media_type: "anime".into(),
+            title: "Solo Leveling".into(),
+            year: Some(2024),
+            cover_url: None,
+            total: Some(12.0),
+            progress: 1.0,
+            score: None,
+            status: "in_progress".into(),
+            anilist_url: "https://anilist.co/anime/151807".into(),
+        })
+        .unwrap();
+
+        assert!(db.get_dirty_anilist_sync_entries().unwrap().is_empty());
+
+        let item = db.get_library().unwrap().pop().unwrap();
+        db.increment_progress(item.library_id, 1.0).unwrap();
+
+        let dirty = db.get_dirty_anilist_sync_entries().unwrap();
+        assert_eq!(dirty.len(), 1);
+        assert_eq!(dirty[0].anilist_id, 151807);
+        assert_eq!(dirty[0].progress, 2.0);
+
+        assert!(db.mark_anilist_synced(item.media_id).unwrap());
+        assert!(db.get_dirty_anilist_sync_entries().unwrap().is_empty());
     }
 }

@@ -73,7 +73,23 @@ struct App {
     cover_fetch_rx: Receiver<CoverFetchResult>,
     pending_covers: HashSet<String>,
     failed_covers: HashMap<String, String>,
+    anilist_push_tx: Sender<AniListPushEvent>,
+    anilist_push_rx: Receiver<AniListPushEvent>,
+    anilist_push_running: bool,
     ext_ui: extensions_ui::ExtensionsUi,
+}
+
+enum AniListPushEvent {
+    EntrySynced {
+        media_id: i64,
+        done: usize,
+        total: usize,
+    },
+    Finished {
+        synced: usize,
+        total: usize,
+        first_error: Option<String>,
+    },
 }
 
 struct CoverFetchResult {
@@ -97,6 +113,7 @@ pub fn run() -> io::Result<()> {
 
 fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
     let (cover_fetch_tx, cover_fetch_rx) = mpsc::channel();
+    let (anilist_push_tx, anilist_push_rx) = mpsc::channel();
     let mut app = App {
         backend: backend::init(),
         view: View::Dashboard,
@@ -118,11 +135,15 @@ fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result
         cover_fetch_rx,
         pending_covers: HashSet::new(),
         failed_covers: HashMap::new(),
+        anilist_push_tx,
+        anilist_push_rx,
+        anilist_push_running: false,
         ext_ui: extensions_ui::ExtensionsUi::new(),
     };
     loop {
         app.refresh();
         poll_cover_fetches(&mut app);
+        poll_anilist_pushes(&mut app);
         if let Some(msg) = app.ext_ui.poll(&app.backend) {
             app.message = msg;
         }
@@ -710,28 +731,88 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('A') => app.prompt(Prompt::AniListClientId),
         KeyCode::Char('T') => app.prompt(Prompt::AniListToken),
         KeyCode::Char('U') => {
-            let token = app.backend.database.get_setting("anilist_access_token");
-            let entries = app.backend.database.get_anilist_sync_entries();
-            app.message = match (token, entries) {
-                (Ok(Some(_token)), Ok(entries)) if entries.is_empty() => "No linked anime or manga entries to push. Import your AniList list first or add AniList URLs in metadata.".into(),
-                (Ok(Some(token)), Ok(entries)) => {
-                    let total = entries.len();
-                    let mut synced = 0;
-                    let mut first_error = None;
-                    for entry in &entries {
-                        match backend::anilist::push_entry(&token, entry) {
-                            Ok(()) => synced += 1,
-                            Err(error) => { if first_error.is_none() { first_error = Some(error); } }
+            if app.anilist_push_running {
+                app.message = "AniList push is already running…".into();
+                return false;
+            }
+            let token = match app.backend.database.get_setting("anilist_access_token") {
+                Ok(Some(token)) => token,
+                Ok(None) => {
+                    app.message = "Authorize AniList first with A, then save your token with T".into();
+                    return false;
+                }
+                Err(error) => {
+                    app.message = format!("Could not read AniList token: {error}");
+                    return false;
+                }
+            };
+
+            let mut entries = match app.backend.database.get_dirty_anilist_sync_entries() {
+                Ok(entries) => entries,
+                Err(error) => {
+                    app.message = format!("Could not read changed AniList entries: {error}");
+                    return false;
+                }
+            };
+
+            if app.view == View::Catalog {
+                if let Some((media_id, _, _)) = app.selected_catalog() {
+                    if let Ok(Some(selected_entry)) =
+                        app.backend.database.get_anilist_sync_entry(media_id)
+                    {
+                        if !entries.iter().any(|e| e.media_id == selected_entry.media_id) {
+                            entries.push(selected_entry);
                         }
                     }
-                    match first_error {
-                        Some(error) => format!("Pushed {synced}/{total} entries; first error: {error}"),
-                        None => format!("Pushed {synced} anime/manga entries to AniList"),
+                }
+            } else if entries.is_empty() {
+                entries = match app.backend.database.get_anilist_sync_entries() {
+                    Ok(all) => all,
+                    Err(error) => {
+                        app.message = format!("Could not read linked AniList entries: {error}");
+                        return false;
+                    }
+                };
+            }
+
+            if entries.is_empty() {
+                app.message = "No linked anime or manga entries to push. Import your AniList list first or add AniList URLs in metadata.".into();
+                return false;
+            }
+
+            let total = entries.len();
+            let tx = app.anilist_push_tx.clone();
+            app.anilist_push_running = true;
+            app.message = format!("Pushing {total} {} to AniList…", if total == 1 { "entry" } else { "entries" });
+            std::thread::spawn(move || {
+                let mut synced = 0;
+                let mut first_error = None;
+                for (idx, entry) in entries.iter().enumerate() {
+                    match backend::anilist::push_entry(&token, entry) {
+                        Ok(()) => {
+                            synced += 1;
+                            let _ = tx.send(AniListPushEvent::EntrySynced {
+                                media_id: entry.media_id,
+                                done: idx + 1,
+                                total,
+                            });
+                        }
+                        Err(error) => {
+                            if first_error.is_none() {
+                                first_error = Some(error);
+                            }
+                            if first_error.as_deref().is_some_and(|e| e.contains("401 Unauthorized")) {
+                                break;
+                            }
+                        }
                     }
                 }
-                (Ok(None), _) => "Authorize AniList first with A, then save your token with T".into(),
-                (Err(error), _) | (_, Err(error)) => format!("Could not read AniList settings or linked entries: {error}"),
-            };
+                let _ = tx.send(AniListPushEvent::Finished {
+                    synced,
+                    total,
+                    first_error,
+                });
+            });
         }
         KeyCode::Char('a') if app.view != View::Dashboard => app.prompt(Prompt::AddType),
         KeyCode::Char('c') if app.view == View::Catalog => {
@@ -1498,6 +1579,36 @@ fn render_selected_cover(
         }
     }
     Ok(())
+}
+
+fn poll_anilist_pushes(app: &mut App) {
+    loop {
+        match app.anilist_push_rx.try_recv() {
+            Ok(AniListPushEvent::EntrySynced {
+                media_id,
+                done,
+                total,
+            }) => {
+                let _ = app.backend.database.mark_anilist_synced(media_id);
+                app.message = format!("Pushing to AniList: {done}/{total}…");
+            }
+            Ok(AniListPushEvent::Finished {
+                synced,
+                total,
+                first_error,
+            }) => {
+                app.anilist_push_running = false;
+                app.message = match first_error {
+                    Some(error) => format!("Pushed {synced}/{total} entries; error: {error}"),
+                    None => format!(
+                        "Pushed {synced} {} to AniList",
+                        if synced == 1 { "entry" } else { "entries" }
+                    ),
+                };
+            }
+            Err(TryRecvError::Empty | TryRecvError::Disconnected) => break,
+        }
+    }
 }
 
 fn poll_cover_fetches(app: &mut App) {

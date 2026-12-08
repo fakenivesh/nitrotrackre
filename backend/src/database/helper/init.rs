@@ -77,8 +77,12 @@ pub fn init_database_at(path: &Path) -> Connection {
         Err(err) => panic!("err: {}", err),
     };
 
-    // Add AniList URL fields to databases created by older versions.
-    for (table, column) in [("anime", "anilist_url"), ("manga", "anilist_url")] {
+    // Add columns introduced by newer versions to existing databases.
+    for (table, column, definition) in [
+        ("anime", "anilist_url", "TEXT"),
+        ("manga", "anilist_url", "TEXT"),
+        ("library", "anilist_dirty", "INTEGER NOT NULL DEFAULT 0"),
+    ] {
         let exists: bool = database
             .prepare(&format!("PRAGMA table_info({table})"))
             .and_then(|mut statement| {
@@ -89,8 +93,8 @@ pub fn init_database_at(path: &Path) -> Connection {
             .any(|name| name == column);
         if !exists {
             database
-                .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} TEXT"))
-                .expect("add AniList URL column");
+                .execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {definition}"))
+                .expect("migrate database column");
         }
     }
 
@@ -234,6 +238,7 @@ CREATE TABLE IF NOT EXISTS library (
 
     is_favorite INTEGER NOT NULL DEFAULT 0,
     notes TEXT,
+    anilist_dirty INTEGER NOT NULL DEFAULT 0,
 
     updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
 );
