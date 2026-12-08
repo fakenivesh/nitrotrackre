@@ -33,6 +33,8 @@ enum View {
 enum Prompt {
     Search,
     AniListSync,
+    AniListClientId,
+    AniListToken,
     AddType,
     AddTitle(String),
     AddYear { media_type: String, title: String },
@@ -294,6 +296,26 @@ impl App {
                     }
                     Err(error) => self.message = error,
                 }
+            }
+            Prompt::AniListClientId => {
+                if input.is_empty() || !input.chars().all(|ch| ch.is_ascii_digit()) {
+                    self.message = "AniList client ID must contain digits only".into();
+                    return;
+                }
+                match self.backend.database.set_setting("anilist_client_id", &input) {
+                    Ok(()) => self.message = format!("Open {} and approve access; then press T to save the token", backend::anilist::authorization_url(&input)),
+                    Err(error) => self.message = format!("Could not save AniList client ID: {error}"),
+                }
+            }
+            Prompt::AniListToken => {
+                let Some(token) = backend::anilist::normalize_token(&input) else {
+                    self.message = "Access token cannot be empty".into();
+                    return;
+                };
+                self.message = match self.backend.database.set_setting("anilist_access_token", &token) {
+                    Ok(()) => "AniList access token saved locally".into(),
+                    Err(error) => format!("Could not save AniList access token: {error}"),
+                };
             }
             Prompt::AddTitle(media_type) => {
                 if input.is_empty() {
@@ -655,6 +677,32 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Up | KeyCode::Char('k') => app.selected = app.selected.saturating_sub(1),
         KeyCode::Char('/') => app.prompt(Prompt::Search),
         KeyCode::Char('I') => app.prompt(Prompt::AniListSync),
+        KeyCode::Char('A') => app.prompt(Prompt::AniListClientId),
+        KeyCode::Char('T') => app.prompt(Prompt::AniListToken),
+        KeyCode::Char('U') => {
+            let token = app.backend.database.get_setting("anilist_access_token");
+            let entries = app.backend.database.get_anilist_sync_entries();
+            app.message = match (token, entries) {
+                (Ok(Some(_token)), Ok(entries)) if entries.is_empty() => "No linked anime or manga entries to push. Import your AniList list first or add AniList URLs in metadata.".into(),
+                (Ok(Some(token)), Ok(entries)) => {
+                    let total = entries.len();
+                    let mut synced = 0;
+                    let mut first_error = None;
+                    for entry in &entries {
+                        match backend::anilist::push_entry(&token, entry) {
+                            Ok(()) => synced += 1,
+                            Err(error) => { if first_error.is_none() { first_error = Some(error); } }
+                        }
+                    }
+                    match first_error {
+                        Some(error) => format!("Pushed {synced}/{total} entries; first error: {error}"),
+                        None => format!("Pushed {synced} anime/manga entries to AniList"),
+                    }
+                }
+                (Ok(None), _) => "Authorize AniList first with A, then save your token with T".into(),
+                (Err(error), _) | (_, Err(error)) => format!("Could not read AniList settings or linked entries: {error}"),
+            };
+        }
         KeyCode::Char('a') if app.view != View::Dashboard => app.prompt(Prompt::AddType),
         KeyCode::Char('c') if app.view == View::Catalog => {
             if let Some((id, _, title)) = app.selected_catalog() {
@@ -889,10 +937,10 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         View::Catalog => draw_catalog(frame, app, areas[1]),
     }
     let (help_first, help_second, help_third) = match app.view {
-        View::Dashboard => ("g random pick · I AniList import · Tab / 1–7 switch views", "", "q quit"),
+        View::Dashboard => ("g random pick · I import · A authorize · T token · U push to AniList · Tab / 1–7 switch views", "", "q quit"),
         View::Catalog => (
             "x type · h status · F favorites · l membership · o sort · O order · / search",
-            "a add · c/d collection · e rename · m metadata · u cover · s status · I AniList import",
+            "a add · c/d collection · e rename · m metadata · u cover · s status · I import · A auth · T token · U push",
             "C complete · P plan · f favorite · +/- · p/t/r progress · v score · n notes · b dates · X clear",
         ),
     };
@@ -925,6 +973,8 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         let (label, hint) = match prompt {
             Prompt::Search => ("Search", "type a title; empty clears the search"),
             Prompt::AniListSync => ("Import AniList list", "enter a public AniList username"),
+            Prompt::AniListClientId => ("AniList client ID", "enter digits; configure redirect URL as https://anilist.co/api/v2/oauth/pin"),
+            Prompt::AniListToken => ("AniList access token", "paste access_token from approved authorization URL"),
             Prompt::AddType => ("Add media", "anime / manga / novel / movie / game"),
             Prompt::AddTitle(_) => ("Title", "enter a title"),
             Prompt::AddYear { .. } => ("Release year", "enter a year or leave empty"),

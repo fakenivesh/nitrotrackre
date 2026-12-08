@@ -70,3 +70,9 @@ The All view combines collection management with the media catalog. Press `x` or
 | `X` | All media | Clear the collection |
 
 The footer in each view lists its view-specific controls.
+
+## AniList
+
+Press `I` and enter a public AniList username to import anime and manga entries. Import is manual and may replace the matching local item's status, progress, and score with the values from AniList.
+
+To push edits back, create an AniList API application with redirect URL `https://anilist.co/api/v2/oauth/pin`. Press `A` and enter its client ID, open the authorization URL shown by Nitrotrackre, and approve access. Then press `T` and paste the access token from AniList. Press `U` to push every linked anime and manga item in the local collection. The token is saved in the local SQLite database as plaintext. Push requires internet access and `curl`; entries without an AniList URL are skipped. Push is manual, does not delete remote entries, and does not sync fields other than status, score, and progress. See the [application guide](../docs/APP_GUIDE.md#anilist-import-and-push) for setup, mappings, and limitations.

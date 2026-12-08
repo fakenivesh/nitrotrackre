@@ -17,8 +17,8 @@ pub struct AniListEntry {
 }
 
 pub fn fetch_user_list(username: &str) -> Result<Vec<AniListEntry>, String> {
-    let query = r#"query ($name: String) { MediaListCollection(userName: $name, type: ANIME) { lists { entries { status score progress media { id type title { romaji english } startDate { year } episodes chapters coverImage { large } siteUrl } } } } }"#;
-    let manga_query = r#"query ($name: String) { MediaListCollection(userName: $name, type: MANGA) { lists { entries { status score progress media { id type title { romaji english } startDate { year } episodes chapters volumes coverImage { large } siteUrl } } } } }"#;
+    let query = r#"query ($name: String) { MediaListCollection(userName: $name, type: ANIME) { lists { entries { status score(format: POINT_100) progress media { id type title { romaji english } startDate { year } episodes chapters coverImage { large } siteUrl } } } } }"#;
+    let manga_query = r#"query ($name: String) { MediaListCollection(userName: $name, type: MANGA) { lists { entries { status score(format: POINT_100) progress media { id type title { romaji english } startDate { year } episodes chapters volumes coverImage { large } siteUrl } } } } }"#;
     let mut entries = Vec::new();
     for (media_type, query) in [("ANIME", query), ("MANGA", manga_query)] {
         let payload = serde_json::json!({ "query": query, "variables": { "name": username } });
@@ -72,4 +72,53 @@ pub fn validate_username(username: &str) -> io::Result<()> {
         return Err(io::Error::new(io::ErrorKind::InvalidInput, "Enter a valid AniList username"));
     }
     Ok(())
+}
+
+pub fn authorization_url(client_id: &str) -> String {
+    format!(
+        "https://anilist.co/api/v2/oauth/authorize?client_id={}&response_type=token",
+        client_id.trim()
+    )
+}
+
+pub fn push_entry(token: &str, entry: &crate::database::AniListSyncEntry) -> Result<(), String> {
+    let (kind, status) = match (entry.media_type.as_str(), entry.status.as_str()) {
+        ("anime", "completed") => ("ANIME", "COMPLETED"),
+        ("anime", "in_progress") => ("ANIME", "CURRENT"),
+        ("anime", "on_hold") => ("ANIME", "PAUSED"),
+        ("anime", "dropped") => ("ANIME", "DROPPED"),
+        ("anime", _) => ("ANIME", "PLANNING"),
+        ("manga", "completed") => ("MANGA", "COMPLETED"),
+        ("manga", "in_progress") => ("MANGA", "CURRENT"),
+        ("manga", "on_hold") => ("MANGA", "PAUSED"),
+        ("manga", "dropped") => ("MANGA", "DROPPED"),
+        ("manga", _) => ("MANGA", "PLANNING"),
+        _ => return Err("Only anime and manga can sync with AniList".into()),
+    };
+    let query = format!("mutation ($mediaId: Int, $status: MediaListStatus, $score: Int, $progress: Int) {{ SaveMediaListEntry(mediaId: $mediaId, status: $status, scoreRaw: $score, progress: $progress) {{ id }} }}");
+    let score = entry.score.map(|score| (score * 10.0).round().clamp(0.0, 100.0) as i64);
+    let variables = serde_json::json!({
+        "mediaId": entry.anilist_id,
+        "status": status,
+        "score": score,
+        "progress": entry.progress.max(0.0).round() as i64,
+    });
+    let payload = serde_json::json!({ "query": query, "variables": variables });
+    let output = Command::new("curl")
+        .args(["-sS", "--fail", "--max-time", "30", "-H", "Content-Type: application/json", "-H", "Accept: application/json", "-H", &format!("Authorization: Bearer {}", token.trim()), "--data-binary", &payload.to_string(), "https://graphql.anilist.co"])
+        .output().map_err(|e| format!("Could not start curl: {e}"))?;
+    if !output.status.success() {
+        return Err(format!("AniList request failed: {}", String::from_utf8_lossy(&output.stderr).trim()));
+    }
+    let response: Value = serde_json::from_slice(&output.stdout).map_err(|e| format!("Could not read AniList response: {e}"))?;
+    if let Some(errors) = response.get("errors") { return Err(format!("AniList error: {errors}")); }
+    if response.pointer("/data/SaveMediaListEntry/id").is_none() { return Err(format!("AniList did not confirm the {kind} update")); }
+    Ok(())
+}
+
+pub fn normalize_token(token: &str) -> Option<String> {
+    let token = token.trim();
+    let token = token.split("access_token=").nth(1).unwrap_or(token);
+    let token = token.split(['&', '#']).next().unwrap_or(token).trim();
+    (!token.is_empty()).then(|| token.to_owned())
 }

@@ -30,6 +30,16 @@ pub struct Statistics {
     pub average_score: Option<f64>,
 }
 
+#[derive(Debug, Clone)]
+pub struct AniListSyncEntry {
+    pub media_id: i64,
+    pub media_type: String,
+    pub anilist_id: i64,
+    pub status: String,
+    pub score: Option<f64>,
+    pub progress: f64,
+}
+
 // ===========================
 pub struct Database {
     database: Connection,
@@ -39,6 +49,13 @@ impl Database {
     pub fn init() -> Self {
         Self {
             database: helper::init::init_database(),
+        }
+    }
+
+    /// Initialize a database connection at an explicit filesystem path.
+    pub fn init_at(path: impl AsRef<std::path::Path>) -> Self {
+        Self {
+            database: helper::init::init_database_at(path.as_ref()),
         }
     }
 
@@ -90,6 +107,27 @@ impl Database {
         )
     }
 
+    pub fn set_setting(&self, key: &str, value: &str) -> Result<()> {
+        self.database.execute("INSERT INTO app_settings(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value=excluded.value", params![key, value])?;
+        Ok(())
+    }
+
+    pub fn get_setting(&self, key: &str) -> Result<Option<String>> {
+        self.database.query_row("SELECT value FROM app_settings WHERE key=?1", [key], |r| r.get(0)).optional()
+    }
+
+    pub fn get_anilist_sync_entries(&self) -> Result<Vec<AniListSyncEntry>> {
+        let mut statement = self.database.prepare("SELECT m.id, m.type, COALESCE(a.anilist_url, g.anilist_url), l.status, l.score, l.progress FROM library l JOIN media m ON m.id=l.media_id LEFT JOIN anime a ON m.type='anime' AND a.media_id=m.id LEFT JOIN manga g ON m.type='manga' AND g.media_id=m.id WHERE m.type IN ('anime','manga') ORDER BY m.title COLLATE NOCASE")?;
+        let rows = statement.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?, r.get::<_, Option<String>>(2)?, r.get::<_, String>(3)?, r.get::<_, Option<f64>>(4)?, r.get::<_, f64>(5)?)))?;
+        let mut result = Vec::new();
+        for row in rows {
+            let (media_id, media_type, url, status, score, progress) = row?;
+            let Some(anilist_id) = url.as_deref().and_then(|url| url.trim_end_matches('/').rsplit('/').next()).and_then(|id| id.parse::<i64>().ok()) else { continue };
+            result.push(AniListSyncEntry { media_id, media_type, anilist_id, status, score, progress });
+        }
+        Ok(result)
+    }
+
     /// Insert or refresh a local anime/manga and its personal library entry.
     pub fn sync_anilist_entry(&self, entry: &crate::anilist::AniListEntry) -> Result<()> {
         let linked_id = match entry.media_type.as_str() {
@@ -110,12 +148,12 @@ impl Database {
         match entry.media_type.as_str() {
             "anime" => {
                 let episodes = entry.total.map(|n| n as i64);
-                let updated = self.update_anime(media_id, episodes, None, None, Some(&entry.anilist_url))?;
-                if !updated { self.add_anime(media_id, episodes, None, None, Some(&entry.anilist_url))?; }
+                let updated = self.database.execute("UPDATE anime SET total_episodes=COALESCE(?1,total_episodes), anilist_url=?2 WHERE media_id=?3", params![episodes, entry.anilist_url, media_id])? > 0;
+                if !updated { self.database.execute("INSERT INTO anime(media_id,total_episodes,anilist_url) VALUES (?1,?2,?3)", params![media_id, episodes, entry.anilist_url])?; }
             }
             "manga" => {
-                let updated = self.update_manga(media_id, entry.total, None, None, Some(&entry.anilist_url))?;
-                if !updated { self.add_manga(media_id, entry.total, None, None, Some(&entry.anilist_url))?; }
+                let updated = self.database.execute("UPDATE manga SET total_chapters=COALESCE(?1,total_chapters), anilist_url=?2 WHERE media_id=?3", params![entry.total, entry.anilist_url, media_id])? > 0;
+                if !updated { self.database.execute("INSERT INTO manga(media_id,total_chapters,anilist_url) VALUES (?1,?2,?3)", params![media_id, entry.total, entry.anilist_url])?; }
             }
             _ => return Ok(()),
         }
@@ -124,7 +162,8 @@ impl Database {
         } else { self.add_to_library(media_id)? };
         self.update_status(library_id, &entry.status)?;
         self.update_score(library_id, entry.score)?;
-        self.update_progress(library_id, entry.progress, entry.total, if entry.media_type == "anime" { "episodes" } else { "chapters" })?;
+        let (_, old_total, old_unit) = self.get_progress(library_id)?.unwrap_or((0.0, None, None));
+        self.update_progress(library_id, entry.progress, entry.total.or(old_total), old_unit.as_deref().unwrap_or(if entry.media_type == "anime" { "episodes" } else { "chapters" }))?;
         Ok(())
     }
 

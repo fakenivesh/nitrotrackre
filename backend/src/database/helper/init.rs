@@ -1,11 +1,56 @@
+use std::path::{Path, PathBuf};
+
 use rusqlite::Connection;
+
+fn non_empty_env(name: &str) -> Option<PathBuf> {
+    std::env::var_os(name)
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+}
+
+fn resolve_database_path(
+    nitrotrack_db: Option<PathBuf>,
+    xdg_data_home: Option<PathBuf>,
+    home: Option<PathBuf>,
+) -> PathBuf {
+    if let Some(path) = nitrotrack_db {
+        return path;
+    }
+
+    let data_root = xdg_data_home.or_else(|| home.map(|dir| dir.join(".local").join("share")));
+    match data_root {
+        Some(root) => root.join("nitrotrack").join("database.db"),
+        None => PathBuf::from("database.db"),
+    }
+}
+
+/// Resolve the active SQLite database path from `NITROTRACK_DB` or XDG data directories.
+pub fn database_path() -> PathBuf {
+    resolve_database_path(
+        non_empty_env("NITROTRACK_DB"),
+        non_empty_env("XDG_DATA_HOME"),
+        non_empty_env("HOME"),
+    )
+}
 
 // ================== INIT DATABASE =================================================
 pub fn init_database() -> Connection {
-    let database = Connection::open("database.db");
+    let path = database_path();
+    init_database_at(&path)
+}
+
+/// Open and initialize the SQLite database at `path`, creating parent directories when needed.
+pub fn init_database_at(path: &Path) -> Connection {
+    if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+        if let Err(err) = std::fs::create_dir_all(parent) {
+            panic!("[backend] [database] failed to create {}: {}", parent.display(), err);
+        }
+    }
+
+    let database = Connection::open(path);
     let database = match database {
         Ok(val) => val,
-        Err(err) => panic!("[backend] [database] err: {}", err),
+        Err(err) => panic!("[backend] [database] err ({}): {}", path.display(), err),
     };
 
     match database.pragma_update(None, "foreign_keys", "ON") {
@@ -103,6 +148,11 @@ CREATE TABLE IF NOT EXISTS game (
     game_mode TEXT
 );
 
+CREATE TABLE IF NOT EXISTS app_settings (
+    key TEXT PRIMARY KEY,
+    value TEXT NOT NULL
+);
+
 -- Personal library and progress
 CREATE TABLE IF NOT EXISTS library (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -138,5 +188,71 @@ CREATE TABLE IF NOT EXISTS library (
 );
 
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_database_path_prefers_override_then_xdg_then_home_then_relative() {
+        assert_eq!(
+            resolve_database_path(
+                Some(PathBuf::from("/custom/my.db")),
+                Some(PathBuf::from("/xdg")),
+                Some(PathBuf::from("/home/user")),
+            ),
+            PathBuf::from("/custom/my.db")
+        );
+
+        assert_eq!(
+            resolve_database_path(
+                None,
+                Some(PathBuf::from("/xdg")),
+                Some(PathBuf::from("/home/user")),
+            ),
+            PathBuf::from("/xdg/nitrotrack/database.db")
+        );
+
+        assert_eq!(
+            resolve_database_path(None, None, Some(PathBuf::from("/home/user"))),
+            PathBuf::from("/home/user/.local/share/nitrotrack/database.db")
+        );
+
+        assert_eq!(
+            resolve_database_path(None, None, None),
+            PathBuf::from("database.db")
+        );
+    }
+
+    #[test]
+    fn init_database_at_creates_parent_directories_and_schema() {
+        let base = std::env::temp_dir().join(format!(
+            "nitrotrack-init-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let db_path = base.join("nested").join("nitrotrack").join("database.db");
+
+        let conn = init_database_at(&db_path);
+        let tables: Vec<String> = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type = 'table' ORDER BY name")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
+
+        assert!(db_path.is_file());
+        assert!(tables.contains(&"media".to_string()));
+        assert!(tables.contains(&"library".to_string()));
+        assert!(tables.contains(&"app_settings".to_string()));
+
+        drop(conn);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+}
 
 // =====================================================================

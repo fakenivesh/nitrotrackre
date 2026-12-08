@@ -1,6 +1,6 @@
 # Nitrotrackre: application guide
 
-This guide describes the application as it exists in this repository. It covers the workspace, startup flow, Linux terminal interface, shared Rust backend, SQLite data model, cover-image cache, build commands, and current platform limits. It is intended both for someone using the app and for someone extending its code.
+This guide describes the application as it exists in this repository. It covers the workspace, startup flow, Linux terminal interface, shared Rust backend, SQLite data model, AniList import and push, cover-image cache, build commands, and current platform limits. It is intended both for someone using the app and for someone extending its code.
 
 ## 1. What the application does
 
@@ -21,6 +21,7 @@ Android has a platform-specific module and is selected at compile time, but that
 │   ├── Cargo.toml
 │   └── src/
 │       ├── lib.rs                   Backend facade and initialization
+│       ├── anilist.rs               AniList GraphQL import and push operations
 │       ├── image_cache.rs           Persistent remote cover cache
 │       └── database/
 │           ├── mod.rs               Models and database operations
@@ -60,9 +61,9 @@ Build/check the UI crate and its backend dependency:
 cargo check --manifest-path ui/Cargo.toml
 ```
 
-The Linux frontend uses Ratatui/Crossterm and embeds the backend as a library; there is no separate backend daemon or network service. The backend opens SQLite in-process. A database named `database.db` is opened relative to the process's current working directory, so launching the binary from different directories can select different database files. The repository includes `ui/database.db`, but the initialization code itself uses the relative filename rather than resolving that file from the executable path.
+The Linux frontend uses Ratatui/Crossterm and embeds the backend as a library; there is no separate backend daemon or network service. The backend opens SQLite in-process at `NITROTRACK_DB` if set, otherwise `$XDG_DATA_HOME/nitrotrack/database.db` (or `~/.local/share/nitrotrack/database.db` when `XDG_DATA_HOME` is unset), falling back to `database.db` in the current directory if neither `XDG_DATA_HOME` nor `HOME` is set. This ensures launching the binary from any working directory uses the same database.
 
-For the image preview, the Linux UI invokes Kitty's `kitten icat` command. A terminal that supports Kitty's graphics protocol and a compatible `kitten` executable are needed to see rendered covers. Cover downloading currently invokes `curl`.
+For the image preview, the Linux UI invokes Kitty's `kitten icat` command. A terminal that supports Kitty's graphics protocol and a compatible `kitten` executable are needed to see rendered covers. Cover downloading and AniList API requests invoke `curl`; AniList response parsing uses `serde_json`. Import and push require internet access.
 
 ## 4. Startup and platform selection
 
@@ -89,11 +90,12 @@ The database and image cache are separate services. Cover URLs are stored as str
 
 `Database::init()` calls `helper::init::init_database()`. Initialization:
 
-1. Opens `database.db` relative to the current directory.
+1. Resolves the database path (`NITROTRACK_DB`, `$XDG_DATA_HOME/nitrotrack/database.db`, `~/.local/share/nitrotrack/database.db`, or `database.db`), creating parent directories if needed, and opens it.
 2. Enables SQLite foreign-key enforcement.
-3. Runs `CREATE TABLE IF NOT EXISTS` statements for the schema.
+3. Runs `CREATE TABLE IF NOT EXISTS` statements for the schema, including `app_settings`.
+4. Checks old `anime` and `manga` tables and adds their nullable `anilist_url` column when missing.
 
-Initialization failures panic rather than being returned to the caller. There is no separate migration framework in the current code. The schema creation statements create missing tables but do not alter old table definitions.
+Initialization failures panic rather than being returned to the caller. There is no general migration framework; the AniList URL migration is a specific startup check. Other schema changes still need their own migration logic because `CREATE TABLE IF NOT EXISTS` does not alter an existing table.
 
 ### Main database model
 
@@ -107,6 +109,7 @@ The schema has a common `media` table, optional type-specific detail tables, and
 | `novel` | Novel metadata | `media_id` primary/foreign key, `novel_format`, `total_chapters`, `total_volumes`, `total_pages` |
 | `game` | Game metadata | `media_id` primary/foreign key, `developer`, `platform`, `game_mode` |
 | `library` | A user's tracking entry for catalog media | status, score, progress and unit, total, dates, favorite, notes, `updated_at` |
+| `app_settings` | Small application settings | string `key` and `value`; currently stores the AniList client ID and access token |
 
 The allowed media types are `anime`, `manga`, `novel`, `movie`, and `game`. Movie has no dedicated detail table. Type-specific rows use `media_id` as a primary key, so each media item can have at most one row in its matching detail table. Their foreign keys cascade on deletion of the media record.
 
@@ -122,6 +125,7 @@ Library statuses are constrained to `planned`, `in_progress`, `completed`, `on_h
 - **Type details:** add/update/get/delete anime, manga, novel, and game detail rows.
 - **Library membership:** add/remove entries, membership check, clear collection, list collection, fetch an entry.
 - **Tracking fields:** status, score, favorite, notes, dates, current progress, total progress, reset, mark complete, and mark planned.
+- **AniList integration:** store client settings, find linked library entries, and import one remote entry into the local catalog and library.
 - **Queries:** search, filter, sort, dashboard statistics, recently updated entries, in-progress entries, favorites, and a random library item.
 
 Most SQL methods return `rusqlite::Result`. Mutation methods commonly return `bool` to report whether a row was affected. This lets the UI distinguish a successful update from an ID that no longer exists. Adding duplicate library membership or violating schema constraints is surfaced as a SQLite error.
@@ -165,6 +169,9 @@ Keys are handled by `handle_key()` in `ui/src/platform/linux.rs`. When a prompt 
 | `/` | Anywhere | Open title search prompt |
 | `a` | Catalog | Add media through type, title, and year prompts |
 | `I` | Anywhere | Import a public AniList user's anime and manga list by username |
+| `A` | Anywhere | Set an AniList client ID and display the authorization link |
+| `T` | Anywhere | Save or replace the AniList access token |
+| `U` | Anywhere | Push linked anime and manga library entries to AniList |
 | `c` | Catalog | Add selected media to the collection if not already present |
 | `d` | Catalog | Remove selected item from the collection; retain catalog record |
 | `D` | Catalog | Delete selected media record (its foreign-key dependents cascade) |
@@ -219,7 +226,58 @@ The `m` prompt parses comma-separated values. Empty fields are stored as null. N
 | Novel | format, chapters, volumes, pages | `light novel,120,8,2400` |
 | Game | developer, platform, mode | `Studio,PC,Single-player` |
 
-The AniList import (`I`) fetches the public anime and manga lists for the entered username. It matches existing catalog entries by AniList URL first and exact title second, then creates missing items. Repeated imports refresh status, progress, total when available, score, release year, and cover from AniList. The import uses `curl` and requires an internet connection. AniList progress and scores map to the app's episode/chapter progress and 0–10 score fields.
+### AniList import and push
+
+The AniList integration is manual and one-way per action: `I` imports from AniList into Nitrotrackre; `U` pushes the current local values to AniList. It does not watch for edits or sync automatically. AniList's GraphQL API is called directly by the backend module `backend/src/anilist.rs` using `curl`.
+
+#### Import from a public username
+
+1. Press `I` anywhere and enter the AniList username.
+2. The app makes separate public GraphQL requests for the user's anime list and manga list. No login or access token is needed to read a public list.
+3. For each entry, it first searches for a local anime/manga row with the same AniList URL. If none exists, it tries an exact case-insensitive title match for the same media type. If neither matches, it creates a catalog record and a library entry.
+
+An import refreshes the matched catalog title, year and cover when AniList provides them, the AniList URL, available episode/chapter total, and local library status, score and progress. Existing exact-title matches can be renamed to AniList's selected English title (or Romaji when English is unavailable). Repeating `I` applies the current AniList values again; it can overwrite local status, score and progress edits. If the app fails while saving entries, earlier entries in that import may already have been saved.
+
+The status and score conversions are:
+
+| AniList | Nitrotrackre |
+| --- | --- |
+| `PLANNING` | `planned` |
+| `CURRENT`, `REPEATING` | `in_progress` |
+| `COMPLETED` | `completed` |
+| `PAUSED` | `on_hold` |
+| `DROPPED` | `dropped` |
+
+The query requests AniList's 100-point score format and divides it by 10 for the local 0–10 score. Import maps AniList progress to local episodes for anime and chapters for manga. The media total becomes the corresponding local total when AniList supplies one; if AniList omits a total, an already saved local total is kept. Locally entered anime season/episode duration and manga volume/publication metadata are retained. Volumes as progress, dates, notes, favorites, repeat count, and custom lists are not imported. If AniList returns no entries across both lists, the app reports that no entries were found.
+
+#### Authorize AniList for pushing
+
+Pushing changes requires an AniList OAuth access token. To create one for this app:
+
+1. In AniList developer settings, create an API application and set its redirect URL to `https://anilist.co/api/v2/oauth/pin`.
+2. Press `A` in Nitrotrackre and enter the application's numeric client ID. The app displays an authorization link; open it in a browser and approve access.
+3. Press `T` and paste the access token displayed after authorization. The prompt also accepts a full URL containing `access_token`.
+4. Press `U` whenever you want to push local changes.
+
+AniList supports this implicit authorization flow for client-side apps and requires bearer-token authorization for mutations ([AniList authentication guide](https://docs.anilist.co/guide/auth/)). Tokens are long-lived (currently one year) and are not refreshed by Nitrotrackre; repeat authorization and token entry when one expires. AniList does not support OAuth scopes, so the token grants broad access to the account's data. To revoke access, remove/revoke the application through AniList account settings. Revoking it does not remove the old token string from SQLite; replace it with a new token if you authorize again.
+
+The client ID and access token are stored in the `app_settings` table in the active `database.db`. The database stores the token as ordinary SQLite text, without encryption. Treat that database file as sensitive and restrict filesystem access accordingly. Re-entering the client ID or token replaces the stored value.
+
+#### Push behavior and field mapping
+
+`U` submits every anime or manga item currently in the local library that has a numeric AniList media ID at the end of its `anilist_url`. Imported entries already have this link. For manually entered media, set the link using the fourth field in the `m` metadata prompt. Items with missing or unrecognized AniList URLs are skipped. AniList creates a list entry if the authenticated account does not already have one, or updates that account's existing entry.
+
+| Nitrotrackre | AniList | Notes |
+| --- | --- | --- |
+| `planned` | `PLANNING` | |
+| `in_progress` | `CURRENT` | |
+| `completed` | `COMPLETED` | |
+| `on_hold` | `PAUSED` | |
+| `dropped` | `DROPPED` | |
+| Score 0–10 | `scoreRaw` 0–100 | Local score multiplied by 10 |
+| Progress | `progress` | Rounded to a whole episode/chapter |
+
+Push does not update totals, volumes, dates, notes, favorites, or custom lists; it does not remove remote list entries when a local item is removed. It sends all linked anime/manga library entries on every `U`, not only entries changed since the last push. AniList API calls are sequential, and the TUI waits while a push or import is running. If one push entry fails, the operation continues with the remaining entries and reports the number that succeeded plus the first error. Import again with `I` to bring remote values back into Nitrotrackre; doing so overwrites the overlapping local fields listed above.
 
 Movie currently has no additional metadata fields, so the UI reports that there are no details for that type.
 
@@ -269,7 +327,7 @@ The UI draws a successfully cached/local image with Kitty's image protocol, size
 
 Database query/update errors generally appear as text in the UI's bottom status line. Some read-only dashboard/catalog reads use defaults on errors (for example, an empty list or zero count), so a database problem may appear as missing data rather than a blocking dialog. Backend initialization currently panics if opening the database or applying schema creation fails.
 
-The UI sends no telemetry and has no remote account/server component. Catalog and collection state persist in SQLite. Remote covers persist in the filesystem cache, while local covers remain at their original paths. The cache is safe to reuse between launches when the same cache root and URL are used.
+The UI sends no telemetry and has no Nitrotrackre-operated account/server component. When the user invokes AniList import or push, the app sends the corresponding GraphQL request to AniList; push requests include the stored bearer token. Catalog, collection state, and AniList OAuth settings persist in SQLite. The access token is stored as plaintext in the active database file, so that file should be protected as a credential. Remote covers persist in the filesystem cache, while local covers remain at their original paths. The cache is safe to reuse between launches when the same cache root and URL are used.
 
 ## 9. Extending the application
 
