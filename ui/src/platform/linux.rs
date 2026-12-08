@@ -12,8 +12,10 @@ use backend::{Backend, database::LibraryItem};
 mod extensions_ui;
 #[path = "manga_reader.rs"]
 mod manga_reader;
+#[path = "theme.rs"]
+mod theme;
 use crossterm::{
-    event::{self, Event, KeyCode, KeyEvent},
+    event::{self, Event, KeyCode, KeyEvent, KeyModifiers},
     execute,
     terminal::{
         EnterAlternateScreen, LeaveAlternateScreen, disable_raw_mode, enable_raw_mode, window_size,
@@ -23,9 +25,12 @@ use ratatui::{
     Terminal,
     backend::CrosstermBackend,
     layout::{Constraint, Direction, Layout, Rect},
-    style::{Color, Modifier, Style},
-    text::Line,
-    widgets::{Block, Borders, Cell, Clear, Paragraph, Row, Table, TableState, Tabs, Wrap},
+    style::{Modifier, Style},
+    text::{Line, Span},
+    widgets::{
+        Block, Borders, Cell, Clear, Gauge, List, ListItem, ListState, Paragraph, Row, Table,
+        TableState, Tabs, Wrap,
+    },
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -58,9 +63,12 @@ struct App {
     backend: Backend,
     view: View,
     selected: usize,
+    dashboard_continue: Vec<LibraryItem>,
+    dashboard_continue_idx: usize,
     prompt: Option<Prompt>,
     input: String,
     query: Option<String>,
+    search_backup: Option<String>,
     catalog_type: Option<String>,
     message: String,
     catalog: Vec<(i64, String, String, Option<i32>)>,
@@ -80,6 +88,10 @@ struct App {
     anilist_push_rx: Receiver<AniListPushEvent>,
     anilist_push_running: bool,
     ext_ui: extensions_ui::ExtensionsUi,
+    theme_index: usize,
+    theme: theme::Theme,
+    show_help: bool,
+    tick: usize,
 }
 
 enum AniListPushEvent {
@@ -118,15 +130,20 @@ pub fn run() -> io::Result<()> {
 fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result<()> {
     let (cover_fetch_tx, cover_fetch_rx) = mpsc::channel();
     let (anilist_push_tx, anilist_push_rx) = mpsc::channel();
+    let backend = backend::init();
+    let (theme_index, theme) = theme::pick_startup_theme(&backend.database);
     let mut app = App {
-        backend: backend::init(),
+        backend,
         view: View::Dashboard,
         selected: 0,
+        dashboard_continue: Vec::new(),
+        dashboard_continue_idx: 0,
         prompt: None,
         input: String::new(),
         query: None,
+        search_backup: None,
         catalog_type: None,
-        message: "Ready".into(),
+        message: format!("Ready · Theme: {} (\\ to switch, ? for help)", theme.name),
         catalog: Vec::new(),
         catalog_availability: None,
         catalog_descending: false,
@@ -144,8 +161,13 @@ fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result
         anilist_push_rx,
         anilist_push_running: false,
         ext_ui: extensions_ui::ExtensionsUi::new(),
+        theme_index,
+        theme,
+        show_help: false,
+        tick: 0,
     };
     loop {
+        app.tick = app.tick.wrapping_add(1);
         app.refresh();
         poll_cover_fetches(&mut app);
         poll_anilist_pushes(&mut app);
@@ -175,7 +197,12 @@ fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result
 
 impl App {
     fn refresh(&mut self) {
-        if self.view == View::Catalog {
+        if self.view == View::Dashboard {
+            self.dashboard_continue = self.backend.database.get_continue_items(8).unwrap_or_default();
+            self.dashboard_continue_idx = self
+                .dashboard_continue_idx
+                .min(self.dashboard_continue.len().saturating_sub(1));
+        } else {
             self.library = self.backend.database.get_library().unwrap_or_default();
             let library_by_id: HashMap<_, _> = self
                 .library
@@ -702,23 +729,56 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         }
         return false;
     }
-    if app.prompt.is_some() {
+    if app.show_help {
+        match key.code {
+            KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => app.show_help = false,
+            _ => {}
+        }
+        return false;
+    }
+    if let Some(prompt_kind) = app.prompt.clone() {
         match key.code {
             KeyCode::Esc => {
+                if matches!(prompt_kind, Prompt::Search) {
+                    app.query = app.search_backup.take();
+                    app.selected = 0;
+                }
                 app.prompt = None;
                 app.message = "Cancelled".into();
             }
-            KeyCode::Enter => app.submit_prompt(),
+            KeyCode::Enter => {
+                app.search_backup = None;
+                app.submit_prompt();
+            }
             KeyCode::Backspace => {
                 app.input.pop();
+                if matches!(prompt_kind, Prompt::Search) {
+                    let q = app.input.trim().to_owned();
+                    app.query = (!q.is_empty()).then_some(q);
+                    app.selected = 0;
+                }
             }
-            KeyCode::Char(ch) => app.input.push(ch),
+            KeyCode::Char(ch) => {
+                app.input.push(ch);
+                if matches!(prompt_kind, Prompt::Search) {
+                    let q = app.input.trim().to_owned();
+                    app.query = (!q.is_empty()).then_some(q);
+                    app.selected = 0;
+                }
+            }
             _ => {}
         }
         return false;
     }
     match key.code {
         KeyCode::Char('q') | KeyCode::Esc => return true,
+        KeyCode::Char('?') => app.show_help = !app.show_help,
+        KeyCode::Char('\\') => {
+            let (idx, theme) = theme::next_theme(&app.backend.database, app.theme_index);
+            app.theme_index = idx;
+            app.theme = theme;
+            app.message = format!("Theme: {}", theme.name);
+        }
         KeyCode::Char('1') => activate_tab(app, 0),
         KeyCode::Char('2') => activate_tab(app, 1),
         KeyCode::Char('3') => activate_tab(app, 2),
@@ -728,14 +788,92 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         KeyCode::Char('7') => activate_tab(app, 6),
         KeyCode::Tab => activate_tab(app, (active_tab(app) + 1) % 7),
         KeyCode::Down | KeyCode::Char('j') => {
-            app.selected = (app.selected + 1).min(app.current_len().saturating_sub(1))
+            if app.view == View::Dashboard {
+                app.dashboard_continue_idx = (app.dashboard_continue_idx + 1)
+                    .min(app.dashboard_continue.len().saturating_sub(1));
+            } else {
+                app.selected = (app.selected + 1).min(app.current_len().saturating_sub(1));
+            }
         }
-        KeyCode::Up | KeyCode::Char('k') => app.selected = app.selected.saturating_sub(1),
-        KeyCode::Char('/') => app.prompt(Prompt::Search),
+        KeyCode::Up | KeyCode::Char('k') => {
+            if app.view == View::Dashboard {
+                app.dashboard_continue_idx = app.dashboard_continue_idx.saturating_sub(1);
+            } else {
+                app.selected = app.selected.saturating_sub(1);
+            }
+        }
+        KeyCode::PageDown => {
+            if app.view == View::Catalog {
+                app.selected = (app.selected + 10).min(app.current_len().saturating_sub(1));
+            }
+        }
+        KeyCode::PageUp => {
+            if app.view == View::Catalog {
+                app.selected = app.selected.saturating_sub(10);
+            }
+        }
+        KeyCode::Char('d') if key.modifiers.contains(KeyModifiers::CONTROL) && app.view == View::Catalog => {
+            app.selected = (app.selected + 10).min(app.current_len().saturating_sub(1));
+        }
+        KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) && app.view == View::Catalog => {
+            app.selected = app.selected.saturating_sub(10);
+        }
+        KeyCode::Home => {
+            if app.view == View::Catalog {
+                app.selected = 0;
+            }
+        }
+        KeyCode::End | KeyCode::Char('G') => {
+            if app.view == View::Catalog {
+                app.selected = app.current_len().saturating_sub(1);
+            }
+        }
+        KeyCode::Char('g') if app.view == View::Catalog => {
+            app.selected = 0;
+        }
+        KeyCode::Enter if app.view == View::Dashboard => {
+            if let Some(item) = app.dashboard_continue.get(app.dashboard_continue_idx).cloned() {
+                app.view = View::Catalog;
+                app.catalog_type = None;
+                app.query = None;
+                app.catalog_availability = None;
+                app.catalog_status_filter = None;
+                app.catalog_favorites_only = false;
+                app.refresh();
+                if let Some(pos) = app.catalog.iter().position(|(id, _, _, _)| *id == item.media_id) {
+                    app.selected = pos;
+                }
+                app.message = format!("Jumped to {}", item.title);
+            }
+        }
+        KeyCode::Char('w') if app.view == View::Dashboard => {
+            if let Some(item) = app.dashboard_continue.get(app.dashboard_continue_idx).cloned() {
+                let year = app
+                    .backend
+                    .database
+                    .get_media(item.media_id)
+                    .ok()
+                    .flatten()
+                    .and_then(|(_, _, _, y, _)| y);
+                app.message = app.ext_ui.open_media_actions(
+                    &app.backend,
+                    item.media_id,
+                    item.media_type,
+                    item.title,
+                    year,
+                    item.progress,
+                );
+            }
+        }
+        KeyCode::Char('/') => {
+            app.search_backup = app.query.clone();
+            app.input = app.query.clone().unwrap_or_default();
+            app.prompt = Some(Prompt::Search);
+        }
         KeyCode::Char('E') => {
             app.message = app.ext_ui.open_manager(&app.backend);
         }
-        KeyCode::Char('w') if app.view == View::Catalog => {
+        KeyCode::Char('w') | KeyCode::Enter if app.view == View::Catalog => {
             if let Some((id, kind, title, year)) = app.catalog.get(app.selected).cloned() {
                 let progress = app
                     .library
@@ -746,6 +884,43 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 app.message = app
                     .ext_ui
                     .open_media_actions(&app.backend, id, kind, title, year, progress);
+            }
+        }
+        KeyCode::Char('y') if app.view == View::Catalog => {
+            if let Some((_, _, title)) = app.selected_catalog() {
+                app.message = if extensions_ui::copy_to_clipboard(&title) {
+                    format!("Copied title: {title}")
+                } else {
+                    format!("Clipboard tool unavailable (install wl-copy/xclip); title: {title}")
+                };
+            }
+        }
+        KeyCode::Char('Y') if app.view == View::Catalog => {
+            if let Some((id, kind, title)) = app.selected_catalog() {
+                let url = match kind.as_str() {
+                    "anime" => app.backend.database.get_anime(id).ok().flatten().and_then(|x| x.3),
+                    "manga" => app.backend.database.get_manga(id).ok().flatten().and_then(|x| x.3),
+                    _ => None,
+                };
+                app.message = match url {
+                    Some(u) if extensions_ui::copy_to_clipboard(&u) => format!("Copied AniList URL for {title}"),
+                    Some(u) => format!("URL: {u}"),
+                    None => format!("No AniList URL saved for {title}"),
+                };
+            }
+        }
+        KeyCode::Char('B') if app.view == View::Catalog => {
+            if let Some((id, kind, title)) = app.selected_catalog() {
+                let url = match kind.as_str() {
+                    "anime" => app.backend.database.get_anime(id).ok().flatten().and_then(|x| x.3),
+                    "manga" => app.backend.database.get_manga(id).ok().flatten().and_then(|x| x.3),
+                    _ => None,
+                };
+                app.message = match url {
+                    Some(u) if extensions_ui::open_with_xdg(&u) => format!("Opened {title} on AniList"),
+                    Some(u) => format!("Could not launch browser for {u}"),
+                    None => format!("No AniList URL saved for {title}"),
+                };
             }
         }
         KeyCode::Char('I') => app.prompt(Prompt::AniListSync),
@@ -882,11 +1057,11 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Char('m') if app.view == View::Catalog => {
             if let Some((media_id, media_type, _)) = app.selected_catalog() {
+                app.input = prefill_metadata(&app.backend.database, media_id, &media_type);
                 app.prompt = Some(Prompt::Metadata {
                     media_id,
                     media_type,
                 });
-                app.input.clear();
             }
         }
         KeyCode::Char('z') if app.view == View::Catalog => {
@@ -917,8 +1092,21 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
                 .map_err(|e| e.to_string())?;
             Ok("Progress decreased".into())
         }),
-        KeyCode::Char('p') if app.view == View::Catalog => app.prompt(Prompt::Progress),
-        KeyCode::Char('t') if app.view == View::Catalog => app.prompt(Prompt::Total),
+        KeyCode::Char('p') if app.view == View::Catalog => {
+            app.input = app
+                .selected_library()
+                .map(|item| item.progress.to_string())
+                .unwrap_or_default();
+            app.prompt = Some(Prompt::Progress);
+        }
+        KeyCode::Char('t') if app.view == View::Catalog => {
+            app.input = app
+                .selected_library()
+                .and_then(|item| item.total_progress)
+                .map(|t| t.to_string())
+                .unwrap_or_default();
+            app.prompt = Some(Prompt::Total);
+        }
         KeyCode::Char('r') if app.view == View::Catalog => app.with_selected_library(|db, item| {
             db.reset_progress(item.library_id)
                 .map_err(|e| e.to_string())?;
@@ -963,9 +1151,29 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
             };
             app.selected = 0;
         }
-        KeyCode::Char('v') if app.view == View::Catalog => app.prompt(Prompt::Score),
-        KeyCode::Char('n') if app.view == View::Catalog => app.prompt(Prompt::Notes),
-        KeyCode::Char('b') if app.view == View::Catalog => app.prompt(Prompt::Dates),
+        KeyCode::Char('v') if app.view == View::Catalog => {
+            app.input = app
+                .selected_library()
+                .and_then(|item| item.score)
+                .map(|s| format!("{s:.1}"))
+                .unwrap_or_default();
+            app.prompt = Some(Prompt::Score);
+        }
+        KeyCode::Char('n') if app.view == View::Catalog => {
+            app.input = app
+                .selected_library()
+                .and_then(|item| item.notes)
+                .unwrap_or_default();
+            app.prompt = Some(Prompt::Notes);
+        }
+        KeyCode::Char('b') if app.view == View::Catalog => {
+            app.input = app
+                .selected_library()
+                .and_then(|item| app.backend.database.get_dates(item.library_id).ok().flatten())
+                .map(|(s, f)| format!("{},{}", s.unwrap_or_default(), f.unwrap_or_default()))
+                .unwrap_or_default();
+            app.prompt = Some(Prompt::Dates);
+        }
         KeyCode::Char('F') if app.view == View::Catalog => {
             app.catalog_favorites_only = !app.catalog_favorites_only;
             app.selected = 0;
@@ -1033,14 +1241,24 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
+    let theme = &app.theme;
     let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(3),
             Constraint::Min(5),
-            Constraint::Length(4),
+            Constraint::Length(3),
         ])
         .split(frame.area());
+
+    let busy = !app.pending_covers.is_empty() || app.anilist_push_running || app.ext_ui.is_busy();
+    let spinner = if busy {
+        const FRAMES: &[&str] = &["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"];
+        format!(" {} ", FRAMES[app.tick % FRAMES.len()])
+    } else {
+        String::new()
+    };
+
     let tabs = Tabs::new(vec![
         "1 Dashboard",
         "2 All",
@@ -1051,59 +1269,108 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         "7 Game",
     ])
     .select(active_tab(app))
-    .style(Style::default().fg(Color::DarkGray))
+    .style(Style::default().fg(theme.muted))
     .highlight_style(
         Style::default()
-            .fg(Color::Cyan)
-            .add_modifier(Modifier::BOLD),
+            .fg(theme.accent)
+            .add_modifier(Modifier::BOLD | Modifier::UNDERLINED),
     )
-    .divider(" ")
+    .divider(" · ")
     .block(
         Block::default()
-            .title(" NITROTRACK ")
-            .borders(Borders::BOTTOM),
+            .title(Line::from(vec![
+                Span::styled(
+                    " NITROTRACK ",
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(
+                    format!("· {} ", theme.name),
+                    Style::default().fg(theme.accent_secondary),
+                ),
+                Span::styled(spinner, Style::default().fg(theme.warning)),
+            ]))
+            .borders(Borders::BOTTOM)
+            .border_style(Style::default().fg(theme.border)),
     );
     frame.render_widget(tabs, areas[0]);
     match app.view {
         View::Dashboard => draw_dashboard(frame, app, areas[1]),
         View::Catalog => draw_catalog(frame, app, areas[1]),
     }
-    let (help_first, help_second, help_third) = match app.view {
-        View::Dashboard => ("g random pick · E extensions · I import · A authorize · T token · U push to AniList · Tab / 1–7 switch views", "", "q quit"),
-        View::Catalog => (
-            "x type · h status · F favorites · l membership · o sort · O order · / search",
-            "w watch/read · E extensions · a add · c/d collection · e rename · m metadata · u cover · s status · I import",
-            "C complete · P plan · f favorite · +/- · p/t/r progress · v score · n notes · b dates · A/T/U AniList · X clear",
-        ),
-    };
+
     let footer = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(1),
             Constraint::Length(1),
             Constraint::Length(1),
-            Constraint::Length(1),
         ])
         .split(areas[2]);
+
+    let shortcuts_line = match app.view {
+        View::Dashboard => hint_line(
+            theme,
+            &[
+                ("j/k", "select"),
+                ("Enter", "open"),
+                ("w", "watch/read"),
+                ("g", "random"),
+                ("E", "extensions"),
+                ("I/A/T/U", "AniList"),
+                ("\\", "theme"),
+                ("?", "help"),
+                ("q", "quit"),
+            ],
+        ),
+        View::Catalog => hint_line(
+            theme,
+            &[
+                ("w/Enter", "watch/read"),
+                ("/", "search"),
+                ("+/-", "progress"),
+                ("s/C/v", "status/score"),
+                ("x/h/F/o", "filter/sort"),
+                ("y/B", "copy/open"),
+                ("E", "ext"),
+                ("\\", "theme"),
+                ("?", "help"),
+            ],
+        ),
+    };
+    let secondary_line = match app.view {
+        View::Dashboard => Line::from(vec![Span::styled(
+            "Tabs: 1–7 or Tab · Tip: press \\ anytime to cycle themes or ? for all keybindings",
+            Style::default().fg(theme.muted),
+        )]),
+        View::Catalog => hint_line(
+            theme,
+            &[
+                ("a", "add"),
+                ("c/d/D", "lib/del"),
+                ("e/m/u", "edit/meta/cover"),
+                ("p/t/r/n/b", "track"),
+                ("g/G", "top/end"),
+                ("0", "reset filters"),
+                ("I/U", "AniList"),
+            ],
+        ),
+    };
+
+    frame.render_widget(Paragraph::new(shortcuts_line), footer[0]);
+    frame.render_widget(Paragraph::new(secondary_line), footer[1]);
     frame.render_widget(
-        Paragraph::new(help_first).style(Style::default().fg(Color::DarkGray)),
-        footer[0],
-    );
-    frame.render_widget(
-        Paragraph::new(help_second).style(Style::default().fg(Color::DarkGray)),
-        footer[1],
-    );
-    frame.render_widget(
-        Paragraph::new(help_third).style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(Line::from(vec![
+            Span::styled("› ", Style::default().fg(theme.accent)),
+            Span::styled(app.message.as_str(), message_style(theme, &app.message)),
+        ])),
         footer[2],
     );
-    frame.render_widget(
-        Paragraph::new(app.message.as_str()).style(Style::default().fg(Color::Yellow)),
-        footer[3],
-    );
+
     if let Some(prompt) = &app.prompt {
         let (label, hint) = match prompt {
-            Prompt::Search => ("Search", "type a title; empty clears the search"),
+            Prompt::Search => ("Search (live)", "type to filter titles live; Esc restores previous search"),
             Prompt::AniListSync => ("Import AniList list", "enter a public AniList username"),
             Prompt::AniListClientId => ("AniList client ID", "enter digits; configure redirect URL as https://anilist.co/api/v2/oauth/pin"),
             Prompt::AniListToken => ("AniList access token", "paste access_token from approved authorization URL"),
@@ -1135,23 +1402,29 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             Prompt::Notes => ("Notes", "enter notes; empty clears them"),
             Prompt::Dates => ("Dates", "start date,finish date (YYYY-MM-DD)"),
         };
-        let area = centered_rect(70, 7, frame.area());
+        let area = centered_rect(72, 7, frame.area());
         frame.render_widget(Clear, area);
         frame.render_widget(
             Paragraph::new(vec![
-                Line::from(hint),
-                Line::from(app.input.as_str()),
-                Line::from("Enter: save    Esc: cancel"),
+                Line::from(hint).style(Style::default().fg(theme.muted)),
+                Line::from(app.input.as_str())
+                    .style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+                Line::from("Enter: save    Esc: cancel")
+                    .style(Style::default().fg(theme.accent_secondary)),
             ])
-            .block(Block::default().title(label).borders(Borders::ALL))
+            .block(theme.block(format!(" {label} "), true))
             .wrap(Wrap { trim: true }),
             area,
         );
     }
-    app.ext_ui.draw(frame);
+    if app.show_help {
+        draw_help_overlay(frame, theme);
+    }
+    app.ext_ui.draw(frame, theme);
 }
 
 fn draw_dashboard(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let theme = &app.theme;
     let db = &app.backend.database;
     let stats = db.get_statistics().unwrap_or_default();
     let total = db.get_total_count().unwrap_or(stats.total_count);
@@ -1165,87 +1438,181 @@ fn draw_dashboard(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         .map(|kind| (kind, db.get_count_by_type(kind).unwrap_or(0)));
     let status_counts = ["planned", "in_progress", "completed", "on_hold", "dropped"]
         .map(|status| (status, db.get_count_by_status(status).unwrap_or(0)));
-    let recent = db.get_recently_updated(6).unwrap_or_default();
-    let continuing = db.get_continue_items(6).unwrap_or_default();
+    let recent = db.get_recently_updated(8).unwrap_or_default();
+
     let chunks = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
             Constraint::Length(4),
+            Constraint::Length(3),
             Constraint::Length(4),
             Constraint::Min(4),
         ])
         .split(area);
-    let stats_text = format!(
-        "Items  {}     Completed  {}     In progress  {}     Favorites  {}     Average score  {}",
-        total,
-        completed,
-        in_progress,
-        favorites,
-        average
-            .map(|x| format!("{x:.1}"))
-            .unwrap_or_else(|| "—".into())
-    );
+
+    // 5 Stat cards
+    let cards = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage(20),
+            Constraint::Percentage(20),
+            Constraint::Percentage(20),
+            Constraint::Percentage(20),
+            Constraint::Percentage(20),
+        ])
+        .split(chunks[0]);
+
+    let avg_str = average
+        .map(|x| format!("{x:.2}"))
+        .unwrap_or_else(|| "—".into());
+    let card_specs = [
+        (" Total ", total.to_string(), theme.accent),
+        (" Completed ", completed.to_string(), theme.success),
+        (" In Progress ", in_progress.to_string(), theme.info),
+        (" Favorites ★ ", favorites.to_string(), theme.favorite),
+        (" Avg Score ", avg_str, theme.accent_secondary),
+    ];
+    for (idx, (title, value, color)) in card_specs.into_iter().enumerate() {
+        frame.render_widget(
+            Paragraph::new(Line::from(Span::styled(
+                format!(" {value}"),
+                Style::default().fg(color).add_modifier(Modifier::BOLD),
+            )))
+            .block(theme.block(title, false)),
+            cards[idx],
+        );
+    }
+
+    // Completion ratio gauge
+    let ratio = if total > 0 {
+        (completed as f64 / total as f64).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let gauge = Gauge::default()
+        .block(theme.block(" Completion Progress ", false))
+        .gauge_style(
+            Style::default()
+                .fg(theme.success)
+                .bg(theme.border)
+                .add_modifier(Modifier::BOLD),
+        )
+        .ratio(ratio)
+        .label(format!("{completed}/{total} completed ({:.0}%)", ratio * 100.0));
+    frame.render_widget(gauge, chunks[1]);
+
+    // Colored type & status breakdown
+    let mut type_spans = vec![Span::styled("Types: ", Style::default().fg(theme.muted))];
+    for (idx, (kind, count)) in type_counts.iter().enumerate() {
+        if idx > 0 {
+            type_spans.push(Span::styled("  ·  ", Style::default().fg(theme.border)));
+        }
+        type_spans.push(Span::styled(
+            format!("{kind}: "),
+            theme.media_type_style(kind),
+        ));
+        type_spans.push(Span::styled(
+            count.to_string(),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        ));
+    }
+    let mut status_spans = vec![Span::styled("Status: ", Style::default().fg(theme.muted))];
+    for (idx, (status, count)) in status_counts.iter().enumerate() {
+        if idx > 0 {
+            status_spans.push(Span::styled("  ·  ", Style::default().fg(theme.border)));
+        }
+        status_spans.push(Span::styled(
+            format!("{}: ", status.replace('_', " ")),
+            theme.status_style(status),
+        ));
+        status_spans.push(Span::styled(
+            count.to_string(),
+            Style::default().fg(theme.text).add_modifier(Modifier::BOLD),
+        ));
+    }
     frame.render_widget(
-        Paragraph::new(stats_text)
-            .block(Block::default().title(" Overview ").borders(Borders::ALL)),
-        chunks[0],
+        Paragraph::new(vec![Line::from(type_spans), Line::from(status_spans)])
+            .block(theme.block(" Breakdown ", false)),
+        chunks[2],
     );
-    let type_counts = type_counts
-        .iter()
-        .map(|(kind, count)| format!("{kind}: {count}"))
-        .collect::<Vec<_>>()
-        .join("     ");
-    let status_counts = status_counts
-        .iter()
-        .map(|(status, count)| format!("{}: {count}", status.replace('_', " ")))
-        .collect::<Vec<_>>()
-        .join("     ");
-    frame.render_widget(
-        Paragraph::new(vec![Line::from(type_counts), Line::from(status_counts)]).block(
-            Block::default()
-                .title(" By type and status ")
-                .borders(Borders::ALL),
-        ),
-        chunks[1],
-    );
+
+    // Bottom columns: Recently updated & interactive Continue list
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(50), Constraint::Percentage(50)])
-        .split(chunks[2]);
-    let recent_text = recent
-        .iter()
-        .map(|item| format!("{}  ·  {}", item.title, item.status.replace('_', " ")))
-        .collect::<Vec<_>>()
-        .join("\n");
-    let continue_text = continuing
-        .iter()
-        .map(|item| {
-            format!(
-                "{}  ·  {}",
-                item.title,
-                item.percentage
-                    .map(|x| format!("{x}%"))
-                    .unwrap_or_else(|| format!("{}", item.progress))
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
+        .split(chunks[3]);
+
+    let recent_items: Vec<ListItem> = if recent.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "No recent activity yet",
+            Style::default().fg(theme.muted),
+        ))]
+    } else {
+        recent
+            .iter()
+            .map(|item| {
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("[{}] ", item.media_type),
+                        theme.media_type_style(&item.media_type),
+                    ),
+                    Span::styled(item.title.clone(), Style::default().fg(theme.text)),
+                    Span::styled("  ·  ", Style::default().fg(theme.muted)),
+                    Span::styled(
+                        item.status.replace('_', " "),
+                        theme.status_style(&item.status),
+                    ),
+                ]))
+            })
+            .collect()
+    };
     frame.render_widget(
-        Paragraph::new(recent_text).block(
-            Block::default()
-                .title(" Recently updated ")
-                .borders(Borders::ALL),
-        ),
+        List::new(recent_items).block(theme.block(" Recently Updated ", false)),
         columns[0],
     );
-    frame.render_widget(
-        Paragraph::new(continue_text)
-            .block(Block::default().title(" Continue ").borders(Borders::ALL)),
+
+    let continue_items: Vec<ListItem> = if app.dashboard_continue.is_empty() {
+        vec![ListItem::new(Span::styled(
+            "No in-progress items — press 2 to browse",
+            Style::default().fg(theme.muted),
+        ))]
+    } else {
+        app.dashboard_continue
+            .iter()
+            .map(|item| {
+                let prog = item
+                    .percentage
+                    .map(|x| format!("{} ({x}%)", item.progress))
+                    .unwrap_or_else(|| format!("{}", item.progress));
+                ListItem::new(Line::from(vec![
+                    Span::styled(
+                        format!("[{}] ", item.media_type),
+                        theme.media_type_style(&item.media_type),
+                    ),
+                    Span::styled(item.title.clone(), Style::default().fg(theme.text)),
+                    Span::styled(format!("  ·  {prog}"), Style::default().fg(theme.accent)),
+                ]))
+            })
+            .collect()
+    };
+    let mut continue_state = ListState::default();
+    if !app.dashboard_continue.is_empty() {
+        continue_state.select(Some(
+            app.dashboard_continue_idx
+                .min(app.dashboard_continue.len().saturating_sub(1)),
+        ));
+    }
+    frame.render_stateful_widget(
+        List::new(continue_items)
+            .block(theme.block(" Continue (j/k · Enter jump · w watch/read) ", true))
+            .highlight_style(theme.highlight_style()),
         columns[1],
+        &mut continue_state,
     );
 }
 
 fn draw_catalog(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let theme = &app.theme;
     let library_by_id: HashMap<_, _> = app
         .library
         .iter()
@@ -1257,16 +1624,27 @@ fn draw_catalog(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         .enumerate()
         .map(|(index, (id, kind, title, _year))| {
             let library_item = library_by_id.get(id).copied();
-            let status = library_item
-                .map(|item| item.status.replace('_', " "))
-                .unwrap_or_else(|| "Available".into());
+            let status_raw = library_item
+                .map(|item| item.status.as_str())
+                .unwrap_or("available");
+            let status = if status_raw == "available" {
+                "Available".to_owned()
+            } else {
+                status_raw.replace('_', " ")
+            };
             let progress = library_item
                 .map(|item| {
+                    let total_suffix = item
+                        .total_progress
+                        .map(|t| format!("/{t}"))
+                        .unwrap_or_default();
                     format!(
-                        "{}{}",
+                        "{}{}{}",
                         item.progress,
+                        total_suffix,
                         item.progress_unit
                             .as_deref()
+                            .filter(|u| !u.is_empty())
                             .map(|unit| format!(" {unit}"))
                             .unwrap_or_default()
                     )
@@ -1281,63 +1659,83 @@ fn draw_catalog(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
             } else {
                 ""
             };
-            let style = if index == app.selected {
-                Style::default().fg(Color::Black).bg(Color::Cyan)
+            let is_selected = index == app.selected;
+            if is_selected {
+                Row::new(vec![
+                    Cell::from(title.clone()),
+                    Cell::from(kind.clone()),
+                    Cell::from(status),
+                    Cell::from(progress),
+                    Cell::from(score),
+                    Cell::from(favorite),
+                ])
+                .style(theme.highlight_style())
             } else {
-                Style::default()
-            };
-            Row::new(vec![
-                Cell::from(title.clone()),
-                Cell::from(kind.clone()),
-                Cell::from(status),
-                Cell::from(progress),
-                Cell::from(score),
-                Cell::from(favorite),
-            ])
-            .style(style)
+                Row::new(vec![
+                    Cell::from(title.clone()).style(Style::default().fg(theme.text)),
+                    Cell::from(kind.clone()).style(theme.media_type_style(kind)),
+                    Cell::from(status).style(theme.status_style(status_raw)),
+                    Cell::from(progress).style(Style::default().fg(theme.muted)),
+                    Cell::from(score).style(Style::default().fg(theme.accent_secondary)),
+                    Cell::from(favorite).style(Style::default().fg(theme.favorite)),
+                ])
+            }
         });
+    let pos_label = if app.catalog.is_empty() {
+        "0/0".to_owned()
+    } else {
+        format!("{}/{}", app.selected + 1, app.catalog.len())
+    };
+    let search_badge = app
+        .query
+        .as_deref()
+        .map(|q| format!(" · \"{q}\""))
+        .unwrap_or_default();
     let table = Table::new(
         rows,
         [
             Constraint::Percentage(38),
             Constraint::Length(8),
-            Constraint::Percentage(20),
             Constraint::Percentage(18),
+            Constraint::Percentage(20),
             Constraint::Length(6),
             Constraint::Length(3),
         ],
     )
     .header(
-        Row::new(["Title", "Type", "Status", "Progress", "Score", "★"])
-            .style(Style::default().add_modifier(Modifier::BOLD)),
+        Row::new(["Title", "Type", "Status", "Progress", "Score", "★"]).style(
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ),
     )
-    .block(
-        Block::default()
-            .title(format!(
-                " All · {} · {} · {} · {} · {} · {} items ",
-                app.catalog_type.as_deref().unwrap_or("all types"),
-                match app.catalog_availability {
-                    Some(true) => "in library",
-                    Some(false) => "available",
-                    None => "all media",
-                },
-                app.catalog_status_filter
-                    .as_deref()
-                    .unwrap_or("all statuses"),
-                if app.catalog_favorites_only {
-                    "favorites"
-                } else {
-                    match app.catalog_sort_by.as_str() {
-                        "updated" => "recent",
-                        "year" => "year",
-                        field => field,
-                    }
-                },
-                if app.catalog_descending { "↓" } else { "↑" },
-                app.catalog.len()
-            ))
-            .borders(Borders::ALL),
-    );
+    .block(theme.block(
+        format!(
+            " All · {} · {} · {} · {} {} · [{}]{} ",
+            app.catalog_type.as_deref().unwrap_or("all types"),
+            match app.catalog_availability {
+                Some(true) => "in library",
+                Some(false) => "available",
+                None => "all media",
+            },
+            app.catalog_status_filter
+                .as_deref()
+                .unwrap_or("all statuses"),
+            if app.catalog_favorites_only {
+                "favorites"
+            } else {
+                match app.catalog_sort_by.as_str() {
+                    "updated" => "recent",
+                    "year" => "year",
+                    field => field,
+                }
+            },
+            if app.catalog_descending { "↓" } else { "↑" },
+            pos_label,
+            search_badge
+        ),
+        true,
+    ));
     let columns = Layout::default()
         .direction(Direction::Horizontal)
         .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
@@ -1345,7 +1743,7 @@ fn draw_catalog(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
     let mut table_state = TableState::default();
     table_state.select(Some(app.selected));
     frame.render_stateful_widget(table, columns[0], &mut table_state);
-    let details = app
+    let details_lines = app
         .selected_catalog()
         .map(|(id, kind, title)| {
             let media = app.backend.database.get_media(id).ok().flatten();
@@ -1359,42 +1757,82 @@ fn draw_catalog(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
                 })
                 .unwrap_or_else(|| ("—".into(), "—".into()));
             let info = format_media_details(&app.backend.database, id, &kind);
-            let library_info = app
-                .library
-                .iter()
-                .find(|item| item.media_id == id)
-                .map(|item| {
-                    format!(
-                        "\n\nLibrary\nStatus: {}\nProgress: {} / {} {}\nScore: {}\nFavorite: {}\nNotes: {}",
+            let mut lines = vec![
+                Line::from(Span::styled(
+                    title,
+                    Style::default()
+                        .fg(theme.accent)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(vec![
+                    Span::styled(kind.clone(), theme.media_type_style(&kind)),
+                    Span::styled(format!(" · Year: {year}"), Style::default().fg(theme.muted)),
+                ]),
+                Line::from(""),
+            ];
+            if description != "—" {
+                lines.push(Line::from(description).style(Style::default().fg(theme.text)));
+                lines.push(Line::from(""));
+            }
+            for line in info.lines() {
+                lines.push(Line::from(line.to_owned()).style(Style::default().fg(theme.muted)));
+            }
+            if let Some(item) = app.library.iter().find(|item| item.media_id == id) {
+                lines.push(Line::from(""));
+                lines.push(Line::from(Span::styled(
+                    "Library",
+                    Style::default()
+                        .fg(theme.accent_secondary)
+                        .add_modifier(Modifier::BOLD),
+                )));
+                lines.push(Line::from(vec![
+                    Span::styled("Status: ", Style::default().fg(theme.muted)),
+                    Span::styled(
                         item.status.replace('_', " "),
-                        item.progress,
-                        item.total_progress
-                            .map(|value| value.to_string())
-                            .unwrap_or_else(|| "?".into()),
-                        item.progress_unit.as_deref().unwrap_or(""),
-                        item.score
-                            .map(|value| format!("{value:.1}"))
-                            .unwrap_or_else(|| "—".into()),
-                        if item.is_favorite { "yes" } else { "no" },
-                        item.notes.as_deref().unwrap_or("—")
-                    )
-                })
-                .unwrap_or_else(|| "\n\nNot in your library".into());
-            format!(
-                "{title}\nType: {kind} · Year: {year}\n\n{description}\n\n{info}{library_info}"
-            )
+                        theme.status_style(&item.status),
+                    ),
+                ]));
+                lines.push(Line::from(format!(
+                    "Progress: {} / {} {}",
+                    item.progress,
+                    item.total_progress
+                        .map(|v| v.to_string())
+                        .unwrap_or_else(|| "?".into()),
+                    item.progress_unit.as_deref().unwrap_or("")
+                )));
+                lines.push(Line::from(format!(
+                    "Score: {}  ·  Favorite: {}",
+                    item.score
+                        .map(|v| format!("{v:.1}"))
+                        .unwrap_or_else(|| "—".into()),
+                    if item.is_favorite { "★ yes" } else { "no" }
+                )));
+                if let Some(notes) = item.notes.as_deref().filter(|n| !n.is_empty()) {
+                    lines.push(
+                        Line::from(format!("Notes: {notes}"))
+                            .style(Style::default().fg(theme.text)),
+                    );
+                }
+            } else {
+                lines.push(Line::from(""));
+                lines.push(
+                    Line::from("Not in your library (press c to add)")
+                        .style(Style::default().fg(theme.muted)),
+                );
+            }
+            lines
         })
-        .unwrap_or_else(|| "Select media to see its details".into());
+        .unwrap_or_else(|| {
+            vec![Line::from("Select media to see its details").style(Style::default().fg(theme.muted))]
+        });
     let side = Layout::default()
         .direction(Direction::Vertical)
         .constraints([Constraint::Percentage(48), Constraint::Percentage(52)])
         .split(columns[1]);
     frame.render_widget(
-        Paragraph::new(details).wrap(Wrap { trim: true }).block(
-            Block::default()
-                .title(" Media details ")
-                .borders(Borders::ALL),
-        ),
+        Paragraph::new(details_lines)
+            .wrap(Wrap { trim: true })
+            .block(theme.block(" Media Details ", false)),
         side[0],
     );
     let has_cover = app
@@ -1403,10 +1841,160 @@ fn draw_catalog(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
         .and_then(|(_, _, _, _, cover)| cover)
         .is_some();
     frame.render_widget(
-        Paragraph::new(if has_cover { "" } else { "No cover set" })
-            .block(Block::default().title(" Cover ").borders(Borders::ALL)),
+        Paragraph::new(if has_cover {
+            Line::from("")
+        } else {
+            Line::from(Span::styled("No cover set (press u to set)", Style::default().fg(theme.muted)))
+        })
+        .block(theme.block(" Cover ", false)),
         side[1],
     );
+}
+
+fn draw_help_overlay(frame: &mut ratatui::Frame<'_>, theme: &theme::Theme) {
+    let area = centered_rect(82, 24, frame.area());
+    frame.render_widget(Clear, area);
+    let rows = vec![
+        ("Navigation", "1–7 / Tab switch tabs · j/k move · g/G top/end · PgUp/PgDn/Ctrl-u/d jump 10"),
+        ("Search & Filter", "/ live search · x type · h status · F favorites · l library · o/O sort · 0 reset"),
+        ("Library & Edit", "a add · c/d lib · D delete · e rename · m metadata · u cover · y/Y copy · B browser"),
+        ("Progress", "+/- step · p progress · t total · r reset · s status · C complete · P plan · v score · n notes · b dates"),
+        ("AniList Sync", "I import user list · A client ID · T access token · U push changes in background"),
+        ("Extensions", "E Extension Manager · w / Enter open Watch/Read/Torrent for selected anime/manga"),
+        ("Manga Reader", "j/k scroll · Space/Bksp page · +/- width · m Scroll/Page mode · [/] chapter · d/D del cache"),
+        ("Themes & UI", "\\ cycle theme (auto-rotates every launch) · ? toggle help · q / Esc quit"),
+    ];
+    let lines: Vec<Line> = rows
+        .into_iter()
+        .flat_map(|(cat, desc)| {
+            vec![
+                Line::from(vec![
+                    Span::styled(
+                        format!("{cat:<16} "),
+                        Style::default()
+                            .fg(theme.accent)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                    Span::styled(desc, Style::default().fg(theme.text)),
+                ]),
+                Line::from(""),
+            ]
+        })
+        .collect();
+    frame.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: true })
+            .block(theme.block(" Keybindings & Help (? / Esc to close) ", true)),
+        area,
+    );
+}
+
+fn hint_line<'a>(theme: &theme::Theme, pairs: &[(&'a str, &'a str)]) -> Line<'a> {
+    let mut spans = Vec::with_capacity(pairs.len() * 3);
+    for (idx, (key, label)) in pairs.iter().enumerate() {
+        if idx > 0 {
+            spans.push(Span::styled(" · ", Style::default().fg(theme.border)));
+        }
+        spans.push(Span::styled(
+            *key,
+            Style::default()
+                .fg(theme.accent)
+                .add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(
+            format!(" {label}"),
+            Style::default().fg(theme.muted),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn message_style(theme: &theme::Theme, msg: &str) -> Style {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("error")
+        || lower.contains("failed")
+        || lower.contains("could not")
+        || lower.contains("invalid")
+        || lower.contains("must be")
+        || lower.contains("unauthorized")
+    {
+        Style::default().fg(theme.danger)
+    } else if lower.contains('…') || lower.contains("pushing") || lower.contains("fetching") {
+        Style::default().fg(theme.warning)
+    } else if lower.starts_with("pushed")
+        || lower.starts_with("updated")
+        || lower.starts_with("added")
+        || lower.starts_with("installed")
+        || lower.starts_with("theme:")
+        || lower.starts_with("copied")
+        || lower.starts_with("opened")
+        || lower.starts_with("imported")
+    {
+        Style::default().fg(theme.success)
+    } else {
+        Style::default().fg(theme.info)
+    }
+}
+
+fn prefill_metadata(db: &backend::database::Database, media_id: i64, kind: &str) -> String {
+    match kind {
+        "anime" => db
+            .get_anime(media_id)
+            .ok()
+            .flatten()
+            .map(|(ep, dur, season, url)| {
+                format!(
+                    "{},{},{},{}",
+                    ep.map(|n| n.to_string()).unwrap_or_default(),
+                    dur.map(|n| n.to_string()).unwrap_or_default(),
+                    season.unwrap_or_default(),
+                    url.unwrap_or_default()
+                )
+            })
+            .unwrap_or_default(),
+        "manga" => db
+            .get_manga(media_id)
+            .ok()
+            .flatten()
+            .map(|(ch, vol, status, url)| {
+                format!(
+                    "{},{},{},{}",
+                    ch.map(|n| n.to_string()).unwrap_or_default(),
+                    vol.map(|n| n.to_string()).unwrap_or_default(),
+                    status.unwrap_or_default(),
+                    url.unwrap_or_default()
+                )
+            })
+            .unwrap_or_default(),
+        "novel" => db
+            .get_novel(media_id)
+            .ok()
+            .flatten()
+            .map(|(fmt, ch, vol, pg)| {
+                format!(
+                    "{},{},{},{}",
+                    fmt.unwrap_or_default(),
+                    ch.map(|n| n.to_string()).unwrap_or_default(),
+                    vol.map(|n| n.to_string()).unwrap_or_default(),
+                    pg.map(|n| n.to_string()).unwrap_or_default()
+                )
+            })
+            .unwrap_or_default(),
+        "game" => db
+            .get_game(media_id)
+            .ok()
+            .flatten()
+            .map(|(dev, plat, mode)| {
+                format!(
+                    "{},{},{}",
+                    dev.unwrap_or_default(),
+                    plat.unwrap_or_default(),
+                    mode.unwrap_or_default()
+                )
+            })
+            .unwrap_or_default(),
+        _ => String::new(),
+    }
 }
 
 fn format_media_details(db: &backend::database::Database, media_id: i64, kind: &str) -> String {
@@ -1485,7 +2073,11 @@ fn render_selected_cover(
     app: &mut App,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> io::Result<()> {
-    let selected_cover = if app.view == View::Catalog && app.prompt.is_none() && !app.ext_ui.is_open() {
+    let selected_cover = if app.view == View::Catalog
+        && app.prompt.is_none()
+        && !app.show_help
+        && !app.ext_ui.is_open()
+    {
         app.selected_catalog().and_then(|(id, _, _)| {
             app.backend
                 .database

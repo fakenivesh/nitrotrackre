@@ -61,27 +61,36 @@ The All view combines collection management with the media catalog. Press `x` or
 | `3` / `4` / `5` | Any | Anime / Manga / Novel tabs |
 | `6` / `7` | Any | Movie / Game tabs |
 | `Tab` | Any | Cycle views |
-| `q` / `Esc` | Any | Quit (or cancel an open prompt) |
+| `\` | Any | Cycle color theme live (also rotates automatically on every launch) |
+| `?` | Any | Toggle full keybindings & help overlay |
+| `q` / `Esc` | Any | Quit (or cancel an open prompt / close help) |
 | `a` | All media | Add media |
-| `/` | Any | Search |
-| `j` / `k` or arrow keys | All media | Select an item |
+| `/` | Any | Live search-as-you-type (`Esc` restores previous search) |
+| `j` / `k` or arrow keys | All media / Dashboard Continue | Move selection |
+| `g` / `Home`, `G` / `End`, `PgUp`/`PgDn`, `Ctrl+u`/`Ctrl+d` | All media | Jump to top, bottom, or ±10 rows |
+| `Enter` | Dashboard Continue / All media | Jump to item in catalog (Dashboard) / open Seanime Watch/Read (Catalog) |
 | `u` | All media | Set or change cover photo |
 | `x` / `h` / `F` / `l` | All media | Filter by type / status / favorites / collection membership |
 | `o` / `O` | All media | Choose sort field / sort order |
 | `c` / `d` | All media | Add to / remove from collection |
 | `f` | All media | Toggle favorite |
 | `0` | All media | Clear search and filters |
-| `e` / `m` / `u` | All media | Rename / edit details / set cover |
-| `p` / `t` / `r` | All media | Edit progress / total / reset progress |
+| `y` / `Y` / `B` | All media | Copy title / copy AniList URL / open AniList page in browser |
+| `e` / `m` / `u` | All media | Rename / edit details (pre-filled) / set cover |
+| `p` / `t` / `r` | All media | Edit progress (pre-filled) / total (pre-filled) / reset progress |
 | `+` / `-` / `s` | All media | Adjust progress / cycle status |
 | `C` / `P` | All media | Mark complete / planned |
-| `v` / `n` / `b` | All media | Edit score / notes / dates |
-| `w` | All media (anime/manga) | Watch stream, read manga, or search torrents via Seanime extensions |
+| `v` / `n` / `b` | All media | Edit score / notes / dates (pre-filled) |
+| `w` | Dashboard Continue / All media | Watch stream, read manga, or search torrents via Seanime extensions |
 | `E` | Any | Open Seanime Extension Manager |
 | `I` / `A` / `T` / `U` | Any | AniList import / client ID / token / background push |
 | `X` | All media | Clear the collection |
 
 The footer in each view lists its view-specific controls.
+
+## Themes
+
+Every launch picks a different palette from `ui/src/platform/theme.rs` (`Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Nord`, `Dracula`, `Rosé Pine`, `Kanagawa`, `Everforest`), persisting `last_theme_index` in `app_settings`. Press `\` anytime to cycle themes live.
 
 ## Seanime Extensions & Manga Reader
 

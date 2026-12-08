@@ -1,5 +1,5 @@
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
@@ -21,12 +21,15 @@ use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::{
     Frame,
     layout::Rect,
-    style::{Color, Modifier, Style},
+    style::{Modifier, Style},
     text::Line,
-    widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-use super::manga_reader::{MangaReaderState, ReaderMode};
+use super::{
+    manga_reader::{MangaReaderState, ReaderMode},
+    theme::Theme,
+};
 
 pub enum ExtModal {
     Manager {
@@ -166,6 +169,7 @@ pub struct ExtensionsUi {
     rx: Receiver<ExtWorkerResult>,
     prefetching: Option<(String, String)>,
     prefetched: HashSet<(String, String)>,
+    chapter_positions: HashMap<(String, String), (ReaderMode, u32, usize)>,
 }
 
 pub enum MangaRenderTarget {
@@ -190,6 +194,7 @@ impl ExtensionsUi {
             rx,
             prefetching: None,
             prefetched: HashSet::new(),
+            chapter_positions: HashMap::new(),
         }
     }
 
@@ -199,6 +204,10 @@ impl ExtensionsUi {
 
     pub fn is_reader_open(&self) -> bool {
         matches!(self.modal, Some(ExtModal::MangaReader { .. }))
+    }
+
+    pub fn is_busy(&self) -> bool {
+        matches!(self.modal, Some(ExtModal::Loading { .. })) || self.prefetching.is_some()
     }
 
     pub fn active_manga_target(
@@ -474,7 +483,16 @@ impl ExtensionsUi {
                         .get(chapter_idx)
                         .map(|c| c.chapter.clone())
                         .unwrap_or_default();
-                    let reader = MangaReaderState::new(pages);
+                    let mut reader = MangaReaderState::new(pages);
+                    if let Some(ch) = chapters.get(chapter_idx) {
+                        if let Some(&(mode, scroll_y, page_idx)) =
+                            self.chapter_positions.get(&(ctx.extension.id.clone(), ch.id.clone()))
+                        {
+                            reader.mode = mode;
+                            reader.scroll_y = scroll_y;
+                            reader.page_idx = page_idx.min(reader.pages.len().saturating_sub(1));
+                        }
+                    }
                     let mode_label = match reader.mode {
                         ReaderMode::Strip => "scroll mode",
                         ReaderMode::Page => "page mode",
@@ -998,6 +1016,41 @@ impl ExtensionsUi {
                     });
                     None
                 }
+                KeyCode::PageDown => {
+                    selected = (selected + 10).min(episodes.len().saturating_sub(1));
+                    self.modal = Some(ExtModal::EpisodeList {
+                        ctx,
+                        episodes,
+                        selected,
+                    });
+                    None
+                }
+                KeyCode::PageUp => {
+                    selected = selected.saturating_sub(10);
+                    self.modal = Some(ExtModal::EpisodeList {
+                        ctx,
+                        episodes,
+                        selected,
+                    });
+                    None
+                }
+                KeyCode::Char('g') | KeyCode::Home => {
+                    self.modal = Some(ExtModal::EpisodeList {
+                        ctx,
+                        episodes,
+                        selected: 0,
+                    });
+                    None
+                }
+                KeyCode::Char('G') | KeyCode::End => {
+                    let last = episodes.len().saturating_sub(1);
+                    self.modal = Some(ExtModal::EpisodeList {
+                        ctx,
+                        episodes,
+                        selected: last,
+                    });
+                    None
+                }
                 KeyCode::Enter => {
                     if let Some(episode) = episodes.get(selected).cloned() {
                         let servers = ctx
@@ -1174,6 +1227,41 @@ impl ExtensionsUi {
                     });
                     None
                 }
+                KeyCode::PageDown => {
+                    selected = (selected + 10).min(chapters.len().saturating_sub(1));
+                    self.modal = Some(ExtModal::ChapterList {
+                        ctx,
+                        chapters,
+                        selected,
+                    });
+                    None
+                }
+                KeyCode::PageUp => {
+                    selected = selected.saturating_sub(10);
+                    self.modal = Some(ExtModal::ChapterList {
+                        ctx,
+                        chapters,
+                        selected,
+                    });
+                    None
+                }
+                KeyCode::Char('g') | KeyCode::Home => {
+                    self.modal = Some(ExtModal::ChapterList {
+                        ctx,
+                        chapters,
+                        selected: 0,
+                    });
+                    None
+                }
+                KeyCode::Char('G') | KeyCode::End => {
+                    let last = chapters.len().saturating_sub(1);
+                    self.modal = Some(ExtModal::ChapterList {
+                        ctx,
+                        chapters,
+                        selected: last,
+                    });
+                    None
+                }
                 KeyCode::Char('d') | KeyCode::Backspace => {
                     let msg = if let Some(ch) = chapters.get(selected) {
                         self.prefetched
@@ -1231,6 +1319,12 @@ impl ExtensionsUi {
                 mut reader,
             } => match key.code {
                 KeyCode::Esc | KeyCode::Char('q') => {
+                    if let Some(ch) = chapters.get(chapter_idx) {
+                        self.chapter_positions.insert(
+                            (ctx.extension.id.clone(), ch.id.clone()),
+                            (reader.mode, reader.scroll_y, reader.page_idx),
+                        );
+                    }
                     let ch_num = chapters
                         .get(chapter_idx)
                         .map(|c| c.chapter.clone())
@@ -1245,6 +1339,12 @@ impl ExtensionsUi {
                     None
                 }
                 KeyCode::Char('c') => {
+                    if let Some(ch) = chapters.get(chapter_idx) {
+                        self.chapter_positions.insert(
+                            (ctx.extension.id.clone(), ch.id.clone()),
+                            (reader.mode, reader.scroll_y, reader.page_idx),
+                        );
+                    }
                     self.modal = Some(ExtModal::ChapterList {
                         ctx,
                         chapters,
@@ -1434,6 +1534,12 @@ impl ExtensionsUi {
                     None
                 }
                 KeyCode::Char(']') | KeyCode::Char('[') => {
+                    if let Some(ch) = chapters.get(chapter_idx) {
+                        self.chapter_positions.insert(
+                            (ctx.extension.id.clone(), ch.id.clone()),
+                            (reader.mode, reader.scroll_y, reader.page_idx),
+                        );
+                    }
                     let next_step = key.code == KeyCode::Char(']');
                     if let Some(target_idx) = adjacent_chapter_index(&chapters, chapter_idx, next_step) {
                         self.open_or_download_chapter(ctx, chapters, target_idx);
@@ -1720,7 +1826,14 @@ impl ExtensionsUi {
                 self.prefetched
                     .insert((ctx.extension.id.clone(), chapter.id.clone()));
                 self.maybe_prefetch_next_chapter(&ctx, &chapters, chapter_idx);
-                let reader = MangaReaderState::new(pages);
+                let mut reader = MangaReaderState::new(pages);
+                if let Some(&(mode, scroll_y, page_idx)) =
+                    self.chapter_positions.get(&(ctx.extension.id.clone(), chapter.id.clone()))
+                {
+                    reader.mode = mode;
+                    reader.scroll_y = scroll_y;
+                    reader.page_idx = page_idx.min(reader.pages.len().saturating_sub(1));
+                }
                 self.modal = Some(ExtModal::MangaReader {
                     ctx,
                     chapters,
@@ -1816,7 +1929,7 @@ impl ExtensionsUi {
         });
     }
 
-    pub fn draw(&self, frame: &mut Frame<'_>) {
+    pub fn draw(&self, frame: &mut Frame<'_>, theme: &Theme) {
         let Some(modal) = &self.modal else {
             return;
         };
@@ -1846,9 +1959,10 @@ impl ExtensionsUi {
                 render_selectable_list(
                     frame,
                     area,
-                    " Seanime Extensions (i install · Space toggle · c config · d remove · x clear manga cache · Esc close) ",
+                    " Seanime Extensions (i install · Space toggle · c config · d remove · x clear cache · Esc close) ",
                     items,
                     *selected,
+                    theme,
                 );
             }
             ExtModal::InstallInput { input } => {
@@ -1856,15 +1970,11 @@ impl ExtensionsUi {
                 frame.render_widget(Clear, box_area);
                 frame.render_widget(
                     Paragraph::new(vec![
-                        Line::from("Enter manifest.json URL or local file path:"),
-                        Line::from(input.as_str()),
-                        Line::from("Enter: install    Esc: back"),
+                        Line::from("Enter manifest.json URL or local file path:").style(Style::default().fg(theme.muted)),
+                        Line::from(input.as_str()).style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+                        Line::from("Enter: install    Esc: back").style(Style::default().fg(theme.accent_secondary)),
                     ])
-                    .block(
-                        Block::default()
-                            .title(" Install Seanime Extension ")
-                            .borders(Borders::ALL),
-                    )
+                    .block(theme.block(" Install Seanime Extension ", true))
                     .wrap(Wrap { trim: true }),
                     box_area,
                 );
@@ -1878,16 +1988,12 @@ impl ExtensionsUi {
                 frame.render_widget(Clear, box_area);
                 frame.render_widget(
                     Paragraph::new(vec![
-                        Line::from(format!("Extension: {extension_id} · Fields: {hint}")),
-                        Line::from("Enter key=value:"),
-                        Line::from(input.as_str()),
-                        Line::from("Enter: save    Esc: back"),
+                        Line::from(format!("Extension: {extension_id} · Fields: {hint}")).style(Style::default().fg(theme.muted)),
+                        Line::from("Enter key=value:").style(Style::default().fg(theme.muted)),
+                        Line::from(input.as_str()).style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+                        Line::from("Enter: save    Esc: back").style(Style::default().fg(theme.accent_secondary)),
                     ])
-                    .block(
-                        Block::default()
-                            .title(" Extension Preference ")
-                            .borders(Borders::ALL),
-                    )
+                    .block(theme.block(" Extension Preference ", true))
                     .wrap(Wrap { trim: true }),
                     box_area,
                 );
@@ -1908,15 +2014,19 @@ impl ExtensionsUi {
                     &format!(" Select Provider for {title} (Enter open · s re-search · Esc close) "),
                     items,
                     *selected,
+                    theme,
                 );
             }
             ExtModal::Loading { title, status } => {
                 let box_area = centered_rect(64, 6, frame.area());
                 frame.render_widget(Clear, box_area);
                 frame.render_widget(
-                    Paragraph::new(vec![Line::from(status.as_str()), Line::from("Esc: cancel")])
-                        .block(Block::default().title(format!(" {title} ")).borders(Borders::ALL))
-                        .wrap(Wrap { trim: true }),
+                    Paragraph::new(vec![
+                        Line::from(status.as_str()).style(Style::default().fg(theme.text)),
+                        Line::from("Esc: cancel").style(Style::default().fg(theme.muted)),
+                    ])
+                    .block(theme.block(format!(" {title} "), true))
+                    .wrap(Wrap { trim: true }),
                     box_area,
                 );
             }
@@ -1935,6 +2045,7 @@ impl ExtensionsUi {
                     &format!(" {} — Pick Match (Enter select · f refine · Esc close) ", ctx.extension.name),
                     items,
                     *selected,
+                    theme,
                 );
             }
             ExtModal::EpisodeList {
@@ -1959,6 +2070,7 @@ impl ExtensionsUi {
                     &format!(" {} — Episodes (Enter play · s re-search · Esc close) ", ctx.title),
                     items,
                     *selected,
+                    theme,
                 );
             }
             ExtModal::ServerOrSourcePicker {
@@ -1989,7 +2101,7 @@ impl ExtensionsUi {
                         servers.iter().map(|s| ListItem::new(s.as_str())).collect(),
                     )
                 };
-                render_selectable_list(frame, area, &title, items, *selected);
+                render_selectable_list(frame, area, &title, items, *selected, theme);
             }
             ExtModal::MangaSearchResults {
                 ctx,
@@ -2009,6 +2121,7 @@ impl ExtensionsUi {
                     &format!(" {} — Pick Manga (Enter select · f refine · Esc close) ", ctx.extension.name),
                     items,
                     *selected,
+                    theme,
                 );
             }
             ExtModal::ChapterList {
@@ -2038,6 +2151,7 @@ impl ExtensionsUi {
                     &format!(" {} — Chapters (Enter read · d del cache · D clear all · s re-search · Esc close) ", ctx.title),
                     items,
                     *selected,
+                    theme,
                 );
             }
             ExtModal::MangaReader {
@@ -2091,10 +2205,7 @@ impl ExtensionsUi {
                         next_status
                     ),
                 };
-                frame.render_widget(
-                    Block::default().title(title).borders(Borders::ALL),
-                    reader_area,
-                );
+                frame.render_widget(theme.block(title, true), reader_area);
                 if full.height > 1 {
                     let bar = Rect {
                         x: full.x,
@@ -2104,7 +2215,7 @@ impl ExtensionsUi {
                     };
                     frame.render_widget(
                         Paragraph::new("j/k scroll · Space/Bksp page · +/- width · m mode · g/G top/end · [/] ch · c list · q exit")
-                            .style(Style::default().fg(Color::DarkGray)),
+                            .style(Style::default().fg(theme.muted)),
                         bar,
                     );
                 }
@@ -2136,6 +2247,7 @@ impl ExtensionsUi {
                     &format!(" {} — Torrents (Enter open magnet · f refine · Esc close) ", ctx.title),
                     items,
                     *selected,
+                    theme,
                 );
             }
             ExtModal::CustomSearchQuery { ctx, input } => {
@@ -2143,11 +2255,11 @@ impl ExtensionsUi {
                 frame.render_widget(Clear, box_area);
                 frame.render_widget(
                     Paragraph::new(vec![
-                        Line::from(format!("Search query in {}:", ctx.extension.name)),
-                        Line::from(input.as_str()),
-                        Line::from("Enter: search    Esc: cancel"),
+                        Line::from(format!("Search query in {}:", ctx.extension.name)).style(Style::default().fg(theme.muted)),
+                        Line::from(input.as_str()).style(Style::default().fg(theme.text).add_modifier(Modifier::BOLD)),
+                        Line::from("Enter: search    Esc: cancel").style(Style::default().fg(theme.accent_secondary)),
                     ])
-                    .block(Block::default().title(" Provider Search ").borders(Borders::ALL))
+                    .block(theme.block(" Provider Search ", true))
                     .wrap(Wrap { trim: true }),
                     box_area,
                 );
@@ -2159,10 +2271,10 @@ impl ExtensionsUi {
                 frame.render_widget(Clear, box_area);
                 frame.render_widget(
                     Paragraph::new(vec![
-                        Line::from(format!("Update progress for {title} to {label}?")),
-                        Line::from("y / Enter: yes    n / Esc: no"),
+                        Line::from(format!("Update progress for {title} to {label}?")).style(Style::default().fg(theme.text)),
+                        Line::from("y / Enter: yes    n / Esc: no").style(Style::default().fg(theme.accent_secondary)),
                     ])
-                    .block(Block::default().title(" Sync Progress ").borders(Borders::ALL))
+                    .block(theme.block(" Sync Progress ", true))
                     .wrap(Wrap { trim: true }),
                     box_area,
                 );
@@ -2177,19 +2289,16 @@ fn render_selectable_list(
     title: &str,
     items: Vec<ListItem<'_>>,
     selected: usize,
+    theme: &Theme,
 ) {
     let mut state = ListState::default();
     if !items.is_empty() {
         state.select(Some(selected.min(items.len().saturating_sub(1))));
     }
     let list = List::new(items)
-        .block(Block::default().title(title).borders(Borders::ALL))
-        .highlight_style(
-            Style::default()
-                .fg(Color::Black)
-                .bg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        );
+        .style(Style::default().fg(theme.text))
+        .block(theme.block(title, true))
+        .highlight_style(theme.highlight_style());
     frame.render_stateful_widget(list, area, &mut state);
 }
 
@@ -2274,7 +2383,7 @@ fn open_manga_dir(dir: &PathBuf) -> String {
     }
 }
 
-fn open_with_xdg(target: &str) -> bool {
+pub(crate) fn open_with_xdg(target: &str) -> bool {
     Command::new("xdg-open")
         .arg(target)
         .stdin(Stdio::null())
@@ -2284,7 +2393,7 @@ fn open_with_xdg(target: &str) -> bool {
         .is_ok()
 }
 
-fn copy_to_clipboard(text: &str) -> bool {
+pub(crate) fn copy_to_clipboard(text: &str) -> bool {
     for (bin, args) in [
         ("wl-copy", &[][..]),
         ("xclip", &["-selection", "clipboard"][..]),

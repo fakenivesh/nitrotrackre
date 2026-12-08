@@ -532,6 +532,16 @@ impl Database {
         Ok(self.database.execute("UPDATE library SET start_date=?1, finish_date=?2, updated_at=CURRENT_TIMESTAMP WHERE id=?3", params![start_date, finish_date, library_id])? > 0)
     }
 
+    pub fn get_dates(&self, library_id: i64) -> Result<Option<(Option<String>, Option<String>)>> {
+        self.database
+            .query_row(
+                "SELECT start_date, finish_date FROM library WHERE id=?1",
+                [library_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+    }
+
     // ===================================================================
     // Progress tracking
 

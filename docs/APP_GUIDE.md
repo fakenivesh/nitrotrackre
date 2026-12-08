@@ -41,6 +41,7 @@ Android has a platform-specific module and is selected at compile time, but that
 │       ├── main.rs                  Compile-time platform selection
 │       └── platform/
 │           ├── linux.rs             Ratatui terminal application and Kitty image loop
+│           ├── theme.rs             8 color themes and automatic per-launch theme rotation
 │           ├── extensions_ui.rs     Extension Manager and Watch/Read/Torrent modals
 │           ├── manga_reader.rs      Kitty Graphics Protocol page & scrollable strip reader
 │           └── android.rs           Android placeholder entry point
@@ -120,7 +121,7 @@ The schema has a common `media` table, optional type-specific detail tables, and
 | `novel` | Novel metadata | `media_id` primary/foreign key, `novel_format`, `total_chapters`, `total_volumes`, `total_pages` |
 | `game` | Game metadata | `media_id` primary/foreign key, `developer`, `platform`, `game_mode` |
 | `library` | A user's tracking entry for catalog media | status, score, progress and unit, total, dates, favorite, notes, `anilist_dirty`, `updated_at` |
-| `app_settings` | Small application settings | string `key` and `value`; currently stores the AniList client ID and access token |
+| `app_settings` | Small application settings | string `key` and `value`; stores AniList client ID, access token, and `last_theme_index` |
 | `extensions` | Installed Seanime extensions | `id`, `name`, `ext_type`, `version`, `lang`, `language`, `manifest_uri`, `enabled`, `manifest_json` |
 | `extension_preferences` | Per-extension `userConfig` values | `(extension_id, key)` primary key, string `value` |
 | `extension_media_links` | Saved provider matches per catalog item | `(media_id, extension_id)` primary key, `provider_media_id`, `provider_title` |
@@ -162,9 +163,18 @@ The Linux UI has seven tabs:
 6. Movie
 7. Game
 
-The Dashboard summarizes the user's collection: total entries, completed and in-progress counts, favorites, average score, counts by type and status, recently updated items, and items to continue. Pressing `g` on the dashboard selects a random item from the collection and displays its title in the status message.
+The Dashboard renders five semantic stat cards (total, completed, in progress, favorites, average score), a completion progress `Gauge`, colored type/status breakdowns, `Recently Updated`, and an interactive `Continue` list (`j`/`k` to select, `Enter` to jump into the catalog, `w` to launch Seanime Watch/Read directly). Pressing `g` picks a random item from the collection.
 
-The All/type views show catalog rows. A row displays title, type, collection status (or `Available`), progress, score, and favorite marker. The side panel shows release year, description, type-specific metadata when available, and collection-specific fields when the item is in the library. A cover preview is drawn in the lower part of the side panel when a cover is set.
+The All/type views show catalog rows with type and status color coding, progress/total, score, favorite star, and a `[row/total]` position indicator. The side panel shows release year, description, type-specific metadata, and collection fields, with a Kitty cover preview below.
+
+### Themes & Quality-of-Life Features
+
+- **Auto-rotating themes (`ui/src/platform/theme.rs`):** Every startup picks a theme different from the previous run (`last_theme_index` in `app_settings`) from 8 built-in palettes (`Tokyo Night`, `Catppuccin Mocha`, `Gruvbox Dark`, `Nord`, `Dracula`, `Rosé Pine`, `Kanagawa`, `Everforest`). Press `\` anytime to cycle themes live.
+- **Help overlay (`?`):** Toggles a categorized shortcut reference modal anywhere.
+- **Live search (`/`):** Filters catalog titles as you type; `Esc` restores your previous search.
+- **Pre-filled edit prompts (`e`, `m`, `p`, `t`, `v`, `n`, `b`):** Pre-populates current values so small edits don't require retyping existing metadata or URLs.
+- **Fast navigation & clipboard/browser actions:** `g`/`Home`, `G`/`End`, `PageUp`/`PageDown`, `Ctrl+u`/`Ctrl+d` in catalog and extension lists; `y` copies the selected title, `Y` copies the AniList URL, and `B` opens the AniList page in your browser (`xdg-open`).
+- **Busy spinner & semantic status line:** Animates a header spinner during background cover, AniList, or extension work and colors status messages by severity.
 
 The UI refreshes catalog and collection data repeatedly while the loop runs. When a type, search, or collection filter is active, the current selection is kept within the available row range.
 
@@ -176,11 +186,17 @@ Keys are handled by `handle_key()` in `ui/src/platform/linux.rs`. When a prompt 
 | --- | --- | --- |
 | `1`…`7` | Anywhere | Switch to Dashboard, All, Anime, Manga, Novel, Movie, Game |
 | `Tab` | Anywhere | Advance to the next tab, wrapping back to Dashboard |
-| `q`, `Esc` | No prompt | Exit the application |
-| `Esc` | Prompt open | Cancel the prompt |
-| `j` / Down | Catalog | Move selection down |
-| `k` / Up | Catalog | Move selection up |
-| `/` | Anywhere | Open title search prompt |
+| `\` | Anywhere | Cycle the active color theme live |
+| `?` | Anywhere | Toggle the keybindings & help overlay |
+| `q`, `Esc` | No prompt | Exit the application (or close help) |
+| `Esc` | Prompt open | Cancel the prompt (restores prior query for Search) |
+| `j` / Down | Catalog / Dashboard Continue | Move selection down |
+| `k` / Up | Catalog / Dashboard Continue | Move selection up |
+| `g` / `Home`, `G` / `End` | Catalog / Episode & Chapter lists | Jump to first or last row |
+| `PageUp`/`PageDown`, `Ctrl+u`/`Ctrl+d` | Catalog (and `PgUp`/`PgDn` in lists) | Jump 10 rows up or down |
+| `Enter` | Dashboard Continue / Catalog (anime/manga) | Jump to item in catalog (Dashboard) / open Seanime `w` actions (Catalog) |
+| `/` | Anywhere | Open live title search prompt |
+| `y` / `Y` / `B` | Catalog | Copy title / copy AniList URL / open AniList URL in browser |
 | `a` | Catalog | Add media through type, title, and year prompts |
 | `I` | Anywhere | Import a public AniList user's anime and manga list by username |
 | `A` | Anywhere | Set an AniList client ID and display the authorization link |
@@ -391,7 +407,8 @@ Keep platform-specific dependencies under target-specific dependency sections in
 | Concern | Source |
 | --- | --- |
 | Platform selection and executable entry | `ui/src/main.rs` |
-| Linux application state, prompts, actions, dashboard, catalog, cover rendering | `ui/src/platform/linux.rs` |
+| Linux application state, prompts, dashboard, catalog, cover rendering | `ui/src/platform/linux.rs` |
+| Color palettes and per-launch theme rotation | `ui/src/platform/theme.rs` |
 | Seanime extension manager and Watch/Read/Torrent TUI flows | `ui/src/platform/extensions_ui.rs` |
 | Kitty Graphics Protocol page & scrollable manhwa strip reader | `ui/src/platform/manga_reader.rs` |
 | Android placeholder | `ui/src/platform/android.rs` |
