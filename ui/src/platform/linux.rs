@@ -10,6 +10,8 @@ use backend::{Backend, database::LibraryItem};
 
 #[path = "extensions_ui.rs"]
 mod extensions_ui;
+#[path = "manga_reader.rs"]
+mod manga_reader;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent},
     execute,
@@ -69,6 +71,7 @@ struct App {
     catalog_favorites_only: bool,
     library: Vec<LibraryItem>,
     rendered_cover: Option<(i64, String, PathBuf, Rect)>,
+    rendered_manga_state: Option<(Rect, u64, bool)>,
     cover_fetch_tx: Sender<CoverFetchResult>,
     cover_fetch_rx: Receiver<CoverFetchResult>,
     pending_covers: HashSet<String>,
@@ -104,6 +107,7 @@ pub fn run() -> io::Result<()> {
     execute!(stdout, EnterAlternateScreen)?;
     let mut terminal = Terminal::new(CrosstermBackend::new(stdout))?;
     let result = app_loop(&mut terminal);
+    manga_reader::kitty_delete_strip_image();
     clear_kitty_cover();
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
@@ -131,6 +135,7 @@ fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result
         catalog_favorites_only: false,
         library: Vec::new(),
         rendered_cover: None,
+        rendered_manga_state: None,
         cover_fetch_tx,
         cover_fetch_rx,
         pending_covers: HashSet::new(),
@@ -149,10 +154,19 @@ fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result
         }
         terminal.draw(|frame| draw(frame, &app))?;
         render_selected_cover(&mut app, terminal)?;
+        render_active_manga_page(&mut app, terminal)?;
         if event::poll(Duration::from_millis(200))? {
             if let Event::Key(key) = event::read()? {
                 if handle_key(&mut app, key) {
                     return Ok(());
+                }
+                // Drain any queued key repeats (e.g. holding j/k) before redrawing.
+                while event::poll(Duration::ZERO)? {
+                    if let Event::Key(next_key) = event::read()? {
+                        if handle_key(&mut app, next_key) {
+                            return Ok(());
+                        }
+                    }
                 }
             }
         }
@@ -676,6 +690,13 @@ fn activate_tab(app: &mut App, tab: usize) {
 
 fn handle_key(app: &mut App, key: KeyEvent) -> bool {
     if app.ext_ui.is_open() {
+        if app.ext_ui.is_reader_open() && key.code == KeyCode::Char('r') {
+            app.rendered_manga_state = None;
+            clear_kitty_cover();
+            manga_reader::kitty_delete_strip_image();
+            app.message = "Redrew page".into();
+            return false;
+        }
         if let Some(msg) = app.ext_ui.handle_key(&app.backend, key) {
             app.message = msg;
         }
@@ -1539,7 +1560,100 @@ fn render_selected_cover(
         PathBuf::from(&cover)
     };
 
-    let dimensions = window_size()?;
+    match render_kitty_image(&image_path, area, false) {
+        Ok(()) => {
+            app.rendered_cover = Some((id, cover, image_path, area));
+        }
+        Err(message) => {
+            app.failed_covers.insert(cover, message.clone());
+            app.message = message;
+        }
+    }
+    Ok(())
+}
+
+fn render_active_manga_page(
+    app: &mut App,
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+) -> io::Result<()> {
+    let size = terminal.size()?;
+    let dims = window_size()?;
+    let frame_area = Rect {
+        x: 0,
+        y: 0,
+        width: size.width,
+        height: size.height,
+    };
+    let Some(target) = app.ext_ui.active_manga_target(
+        frame_area,
+        dims.columns,
+        dims.rows,
+        dims.width,
+        dims.height,
+    ) else {
+        if let Some((_, _, is_strip)) = app.rendered_manga_state.take() {
+            if is_strip {
+                manga_reader::kitty_delete_strip_image();
+            } else {
+                clear_kitty_cover();
+            }
+        }
+        return Ok(());
+    };
+
+    if app.rendered_cover.take().is_some() {
+        clear_kitty_cover();
+    }
+
+    match target {
+        extensions_ui::MangaRenderTarget::File { path, area, key } => {
+            let state = (area, key, false);
+            if app.rendered_manga_state == Some(state) {
+                return Ok(());
+            }
+            if let Some((_, _, prev_strip)) = app.rendered_manga_state.take() {
+                if prev_strip {
+                    manga_reader::kitty_delete_strip_image();
+                } else {
+                    clear_kitty_cover();
+                }
+            }
+            match render_kitty_image(&path, area, false) {
+                Ok(()) => app.rendered_manga_state = Some(state),
+                Err(message) => app.message = message,
+            }
+        }
+        extensions_ui::MangaRenderTarget::Strip { area, slice_h, key } => {
+            let state = (area, key, true);
+            if app.rendered_manga_state == Some(state) {
+                return Ok(());
+            }
+            let prev_area_changed = app
+                .rendered_manga_state
+                .is_some_and(|(prev_area, _, prev_strip)| !prev_strip || prev_area != area);
+            if prev_area_changed {
+                clear_kitty_cover();
+                manga_reader::kitty_delete_strip_image();
+            }
+            match app.ext_ui.render_active_strip_rgb(slice_h) {
+                Ok(Some((w, h, rgb))) => {
+                    manga_reader::kitty_draw_rgb_atomic(w, h, rgb, area, slice_h)?;
+                    app.rendered_manga_state = Some(state);
+                }
+                Ok(None) => {}
+                Err(message) => app.message = message,
+            }
+        }
+    }
+    Ok(())
+}
+
+fn render_kitty_image(
+    image_path: &std::path::Path,
+    area: Rect,
+    scale_up: bool,
+) -> Result<(), String> {
+    let dimensions = window_size().map_err(|e| format!("Kitty preview unavailable: {e}"))?;
     let place = format!(
         "{}x{}@{}x{}",
         area.width.saturating_sub(2),
@@ -1551,34 +1665,25 @@ fn render_selected_cover(
         "{},{},{},{}",
         dimensions.columns, dimensions.rows, dimensions.width, dimensions.height
     );
-    let status = std::process::Command::new("kitten")
-        .args([
-            "icat",
-            "--stdin=no",
-            "--transfer-mode=stream",
-            "--use-window-size",
-            &window,
-            "--place",
-            &place,
-        ])
-        .arg(&image_path)
-        .status();
-    match status {
-        Ok(status) if status.success() => {
-            app.rendered_cover = Some((id, cover, image_path, area));
-        }
-        Ok(_) => {
-            let message = "Kitty could not render this cover".to_owned();
-            app.failed_covers.insert(cover, message.clone());
-            app.message = message;
-        }
-        Err(error) => {
-            let message = format!("Kitty preview unavailable: {error}");
-            app.failed_covers.insert(cover, message.clone());
-            app.message = message;
-        }
+    let mut cmd = std::process::Command::new("kitten");
+    cmd.args([
+        "icat",
+        "--stdin=no",
+        "--transfer-mode=stream",
+        "--use-window-size",
+        &window,
+        "--place",
+        &place,
+    ]);
+    if scale_up {
+        cmd.arg("--scale-up");
     }
-    Ok(())
+    let status = cmd.arg(image_path).status();
+    match status {
+        Ok(status) if status.success() => Ok(()),
+        Ok(_) => Err("Kitty could not render this image".to_owned()),
+        Err(error) => Err(format!("Kitty preview unavailable: {error}")),
+    }
 }
 
 fn poll_anilist_pushes(app: &mut App) {

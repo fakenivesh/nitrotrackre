@@ -8,4 +8,5 @@ backend = { path = "../backend" }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 crossterm = "0.28"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp", "gif", "rayon"] }
 ratatui = "0.29"

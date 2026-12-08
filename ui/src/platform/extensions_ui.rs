@@ -24,7 +24,8 @@ use ratatui::{
     widgets::{Block, Borders, Clear, List, ListItem, ListState, Paragraph, Wrap},
 };
 
-#[derive(Clone)]
+use super::manga_reader::{MangaReaderState, ReaderMode};
+
 pub enum ExtModal {
     Manager {
         extensions: Vec<InstalledExtension>,
@@ -78,6 +79,13 @@ pub enum ExtModal {
         chapters: Vec<ChapterDetails>,
         selected: usize,
     },
+    MangaReader {
+        ctx: ActionContext,
+        chapters: Vec<ChapterDetails>,
+        chapter_idx: usize,
+        chapter_dir: PathBuf,
+        reader: MangaReaderState,
+    },
     TorrentResults {
         ctx: ActionContext,
         torrents: Vec<AnimeTorrent>,
@@ -130,7 +138,8 @@ pub enum ExtWorkerResult {
     },
     ChapterOpened {
         ctx: ActionContext,
-        chapter: ChapterDetails,
+        chapters: Vec<ChapterDetails>,
+        chapter_idx: usize,
         result: Result<PathBuf, String>,
     },
     Torrents {
@@ -149,6 +158,19 @@ pub struct ExtensionsUi {
     rx: Receiver<ExtWorkerResult>,
 }
 
+pub enum MangaRenderTarget {
+    File {
+        path: PathBuf,
+        area: Rect,
+        key: u64,
+    },
+    Strip {
+        area: Rect,
+        slice_h: u32,
+        key: u64,
+    },
+}
+
 impl ExtensionsUi {
     pub fn new() -> Self {
         let (tx, rx) = mpsc::channel();
@@ -161,6 +183,56 @@ impl ExtensionsUi {
 
     pub fn is_open(&self) -> bool {
         self.modal.is_some()
+    }
+
+    pub fn is_reader_open(&self) -> bool {
+        matches!(self.modal, Some(ExtModal::MangaReader { .. }))
+    }
+
+    pub fn active_manga_target(
+        &mut self,
+        frame_area: Rect,
+        term_cols: u16,
+        term_rows: u16,
+        term_px_w: u16,
+        term_px_h: u16,
+    ) -> Option<MangaRenderTarget> {
+        let Some(ExtModal::MangaReader { reader, .. }) = &mut self.modal else {
+            return None;
+        };
+        let area = reader.strip_viewport_rect(frame_area);
+        if area.width <= 2 || area.height <= 2 {
+            return None;
+        }
+        match reader.mode {
+            ReaderMode::Page => {
+                let path = reader.pages.get(reader.page_idx)?.clone();
+                Some(MangaRenderTarget::File {
+                    path,
+                    area,
+                    key: reader.render_key(),
+                })
+            }
+            ReaderMode::Strip => {
+                let slice_h =
+                    reader.strip_slice_height(area, term_cols, term_rows, term_px_w, term_px_h);
+                Some(MangaRenderTarget::Strip {
+                    area,
+                    slice_h,
+                    key: reader.render_key(),
+                })
+            }
+        }
+    }
+
+    pub fn render_active_strip_rgb(
+        &mut self,
+        slice_h: u32,
+    ) -> Result<Option<(u32, u32, &[u8])>, String> {
+        let Some(ExtModal::MangaReader { reader, .. }) = &mut self.modal else {
+            return Ok(None);
+        };
+        Ok(Some(reader.render_strip_rgb(slice_h)?))
     }
 
     pub fn open_manager(&mut self, backend: &Backend) -> String {
@@ -370,22 +442,45 @@ impl ExtensionsUi {
             },
             ExtWorkerResult::ChapterOpened {
                 ctx,
-                chapter,
+                chapters,
+                chapter_idx,
                 result,
             } => match result {
                 Ok(dir) => {
-                    let open_msg = open_manga_dir(&dir);
-                    let next_num = chapter.chapter.parse::<f64>().ok();
-                    self.modal = Some(ExtModal::ConfirmProgress {
-                        media_id: ctx.media_id,
-                        title: ctx.title,
-                        label: format!("Chapter {}", chapter.chapter),
-                        new_progress: next_num,
+                    let pages = collect_sorted_pages(&dir);
+                    if pages.is_empty() {
+                        self.modal = Some(ExtModal::ChapterList {
+                            ctx,
+                            chapters,
+                            selected: chapter_idx,
+                        });
+                        return "Downloaded 0 readable image pages for this chapter".into();
+                    }
+                    let count = pages.len();
+                    let ch_label = chapters
+                        .get(chapter_idx)
+                        .map(|c| c.chapter.clone())
+                        .unwrap_or_default();
+                    let reader = MangaReaderState::new(pages, 75);
+                    let mode_label = match reader.mode {
+                        ReaderMode::Strip => "scroll mode",
+                        ReaderMode::Page => "page mode",
+                    };
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir: dir,
+                        reader,
                     });
-                    open_msg
+                    format!("Reading Chapter {ch_label} ({count} images · {mode_label})")
                 }
                 Err(err) => {
-                    self.modal = None;
+                    self.modal = Some(ExtModal::ChapterList {
+                        ctx,
+                        chapters,
+                        selected: chapter_idx,
+                    });
                     format!("Failed to fetch chapter pages: {err}")
                 }
             },
@@ -1024,8 +1119,8 @@ impl ExtensionsUi {
                     None
                 }
                 KeyCode::Enter => {
-                    if let Some(chapter) = chapters.get(selected).cloned() {
-                        self.spawn_open_chapter(ctx, chapter);
+                    if !chapters.is_empty() {
+                        self.spawn_open_chapter(ctx, chapters, selected);
                     }
                     None
                 }
@@ -1034,6 +1129,243 @@ impl ExtensionsUi {
                         ctx,
                         chapters,
                         selected,
+                    });
+                    None
+                }
+            },
+
+            ExtModal::MangaReader {
+                ctx,
+                chapters,
+                chapter_idx,
+                chapter_dir,
+                mut reader,
+            } => match key.code {
+                KeyCode::Esc | KeyCode::Char('q') => {
+                    let ch_num = chapters
+                        .get(chapter_idx)
+                        .map(|c| c.chapter.clone())
+                        .unwrap_or_default();
+                    let next_num = ch_num.parse::<f64>().ok();
+                    self.modal = Some(ExtModal::ConfirmProgress {
+                        media_id: ctx.media_id,
+                        title: ctx.title,
+                        label: format!("Chapter {ch_num}"),
+                        new_progress: next_num,
+                    });
+                    None
+                }
+                KeyCode::Char('c') => {
+                    self.modal = Some(ExtModal::ChapterList {
+                        ctx,
+                        chapters,
+                        selected: chapter_idx,
+                    });
+                    None
+                }
+                KeyCode::Char('o') => {
+                    let msg = open_manga_dir(&chapter_dir);
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    Some(msg)
+                }
+                KeyCode::Char('m') => {
+                    reader.toggle_mode();
+                    let msg = match reader.mode {
+                        ReaderMode::Strip => "Switched to continuous scroll mode".into(),
+                        ReaderMode::Page => "Switched to single-page fit mode".into(),
+                    };
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    Some(msg)
+                }
+                KeyCode::Char('+') | KeyCode::Char('=') => {
+                    reader.adjust_width(10);
+                    let pct = reader.width_pct;
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    Some(format!("Reader width: {pct}%"))
+                }
+                KeyCode::Char('-') => {
+                    reader.adjust_width(-10);
+                    let pct = reader.width_pct;
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    Some(format!("Reader width: {pct}%"))
+                }
+                KeyCode::Char('j') | KeyCode::Down => {
+                    let mut msg = None;
+                    match reader.mode {
+                        ReaderMode::Strip => {
+                            let step = (reader.last_slice_h / 6).max(80) as i32;
+                            if !reader.scroll_by(step, reader.last_slice_h) {
+                                msg = Some("End of chapter — press ] for next chapter or q to finish".into());
+                            }
+                        }
+                        ReaderMode::Page => {
+                            if reader.page_idx + 1 < reader.pages.len() {
+                                reader.page_idx += 1;
+                            } else {
+                                msg = Some("Last page — press ] for next chapter or q to finish".into());
+                            }
+                        }
+                    }
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    msg
+                }
+                KeyCode::Char('k') | KeyCode::Up => {
+                    match reader.mode {
+                        ReaderMode::Strip => {
+                            let step = (reader.last_slice_h / 6).max(80) as i32;
+                            reader.scroll_by(-step, reader.last_slice_h);
+                        }
+                        ReaderMode::Page => {
+                            reader.page_idx = reader.page_idx.saturating_sub(1);
+                        }
+                    }
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    None
+                }
+                KeyCode::Right
+                | KeyCode::Char('l')
+                | KeyCode::Char(' ')
+                | KeyCode::PageDown
+                | KeyCode::Char('n')
+                | KeyCode::Enter => {
+                    let mut msg = None;
+                    match reader.mode {
+                        ReaderMode::Strip => {
+                            let step = ((reader.last_slice_h * 3) / 4).max(160) as i32;
+                            if !reader.scroll_by(step, reader.last_slice_h) {
+                                msg = Some("End of chapter — press ] for next chapter or q to finish".into());
+                            }
+                        }
+                        ReaderMode::Page => {
+                            if reader.page_idx + 1 < reader.pages.len() {
+                                reader.page_idx += 1;
+                            } else {
+                                msg = Some("Last page — press ] for next chapter or q to finish".into());
+                            }
+                        }
+                    }
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    msg
+                }
+                KeyCode::Left
+                | KeyCode::Char('h')
+                | KeyCode::Backspace
+                | KeyCode::PageUp
+                | KeyCode::Char('p') => {
+                    match reader.mode {
+                        ReaderMode::Strip => {
+                            let step = ((reader.last_slice_h * 3) / 4).max(160) as i32;
+                            reader.scroll_by(-step, reader.last_slice_h);
+                        }
+                        ReaderMode::Page => {
+                            reader.page_idx = reader.page_idx.saturating_sub(1);
+                        }
+                    }
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    None
+                }
+                KeyCode::Char('g') => {
+                    match reader.mode {
+                        ReaderMode::Strip => reader.scroll_y = 0,
+                        ReaderMode::Page => reader.page_idx = 0,
+                    }
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    None
+                }
+                KeyCode::Char('G') => {
+                    match reader.mode {
+                        ReaderMode::Strip => reader.scroll_y = reader.max_scroll_y(reader.last_slice_h),
+                        ReaderMode::Page => reader.page_idx = reader.pages.len().saturating_sub(1),
+                    }
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    None
+                }
+                KeyCode::Char(']') | KeyCode::Char('[') => {
+                    let next_step = key.code == KeyCode::Char(']');
+                    if let Some(target_idx) = adjacent_chapter_index(&chapters, chapter_idx, next_step) {
+                        self.spawn_open_chapter(ctx, chapters, target_idx);
+                        return None;
+                    }
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
+                    });
+                    Some(if next_step {
+                        "Already at the latest available chapter".into()
+                    } else {
+                        "Already at the first available chapter".into()
+                    })
+                }
+                _ => {
+                    self.modal = Some(ExtModal::MangaReader {
+                        ctx,
+                        chapters,
+                        chapter_idx,
+                        chapter_dir,
+                        reader,
                     });
                     None
                 }
@@ -1279,7 +1611,15 @@ impl ExtensionsUi {
         });
     }
 
-    fn spawn_open_chapter(&mut self, ctx: ActionContext, chapter: ChapterDetails) {
+    fn spawn_open_chapter(
+        &mut self,
+        ctx: ActionContext,
+        chapters: Vec<ChapterDetails>,
+        chapter_idx: usize,
+    ) {
+        let Some(chapter) = chapters.get(chapter_idx).cloned() else {
+            return;
+        };
         let tx = self.tx.clone();
         let loaded = ctx.loaded.clone();
         let ext_id = ctx.extension.id.clone();
@@ -1294,7 +1634,8 @@ impl ExtensionsUi {
                 .and_then(|pages| download_manga_chapter_pages(&ext_id, &ch_id, &pages));
             let _ = tx.send(ExtWorkerResult::ChapterOpened {
                 ctx,
-                chapter,
+                chapters,
+                chapter_idx,
                 result,
             });
         });
@@ -1532,6 +1873,56 @@ impl ExtensionsUi {
                     *selected,
                 );
             }
+            ExtModal::MangaReader {
+                ctx,
+                chapters,
+                chapter_idx,
+                reader,
+                ..
+            } => {
+                let full = frame.area();
+                frame.render_widget(Clear, full);
+                let ch_label = chapters
+                    .get(*chapter_idx)
+                    .map(|c| c.chapter.as_str())
+                    .unwrap_or("?");
+                let reader_area = reader.strip_viewport_rect(full);
+                let title = match reader.mode {
+                    ReaderMode::Strip => format!(
+                        " {} · Ch. {} · {}% ({}/{}) [Scroll {}%] ",
+                        ctx.title,
+                        ch_label,
+                        reader.scroll_percent(),
+                        reader.current_segment_index() + 1,
+                        reader.pages.len(),
+                        reader.width_pct
+                    ),
+                    ReaderMode::Page => format!(
+                        " {} · Ch. {} · Page {}/{} [Page] ",
+                        ctx.title,
+                        ch_label,
+                        reader.page_idx + 1,
+                        reader.pages.len()
+                    ),
+                };
+                frame.render_widget(
+                    Block::default().title(title).borders(Borders::ALL),
+                    reader_area,
+                );
+                if full.height > 1 {
+                    let bar = Rect {
+                        x: full.x,
+                        y: full.y + full.height - 1,
+                        width: full.width,
+                        height: 1,
+                    };
+                    frame.render_widget(
+                        Paragraph::new("j/k scroll · Space/Bksp page · +/- width · m mode · g/G top/end · [/] ch · c list · q exit")
+                            .style(Style::default().fg(Color::DarkGray)),
+                        bar,
+                    );
+                }
+            }
             ExtModal::TorrentResults {
                 ctx,
                 torrents,
@@ -1624,6 +2015,41 @@ fn centered_rect(width: u16, height: u16, area: Rect) -> Rect {
         y: area.y + area.height.saturating_sub(h) / 2,
         width: w,
         height: h,
+    }
+}
+
+fn collect_sorted_pages(dir: &PathBuf) -> Vec<PathBuf> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|e| e.path())
+        .filter(|p| p.is_file())
+        .collect();
+    files.sort();
+    files
+}
+
+fn adjacent_chapter_index(
+    chapters: &[ChapterDetails],
+    current: usize,
+    next: bool,
+) -> Option<usize> {
+    if chapters.len() <= 1 {
+        return None;
+    }
+    let first_num = chapters.first().and_then(|c| c.chapter.parse::<f64>().ok());
+    let last_num = chapters.last().and_then(|c| c.chapter.parse::<f64>().ok());
+    let descending = match (first_num, last_num) {
+        (Some(a), Some(b)) => a > b,
+        _ => false,
+    };
+    let forward_in_vec = if descending { !next } else { next };
+    if forward_in_vec {
+        (current + 1 < chapters.len()).then_some(current + 1)
+    } else {
+        current.checked_sub(1)
     }
 }
 
