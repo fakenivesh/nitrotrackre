@@ -298,6 +298,131 @@ pub fn build_extension_media(title: &str, release_year: Option<i32>, anilist_id:
     }
 }
 
+pub fn manga_cache_root() -> PathBuf {
+    if let Some(dir) = std::env::var_os("NITROTRACK_MANGA_CACHE_DIR").filter(|v| !v.is_empty()) {
+        return PathBuf::from(dir);
+    }
+    let cache_root = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .filter(|v| !v.is_empty())
+                .map(|home| PathBuf::from(home).join(".cache"))
+        })
+        .unwrap_or_else(std::env::temp_dir);
+    cache_root.join("nitrotrack").join("manga")
+}
+
+pub fn manga_chapter_dir_in(root: &Path, extension_id: &str, chapter_id: &str) -> PathBuf {
+    let safe_ext: String = extension_id
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' { ch } else { '_' })
+        .collect();
+    let safe_chapter: String = chapter_id
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
+        .collect();
+    root.join(safe_ext).join(safe_chapter)
+}
+
+pub fn manga_chapter_dir(extension_id: &str, chapter_id: &str) -> PathBuf {
+    manga_chapter_dir_in(&manga_cache_root(), extension_id, chapter_id)
+}
+
+pub fn is_manga_chapter_cached_in(root: &Path, extension_id: &str, chapter_id: &str) -> bool {
+    let dir = manga_chapter_dir_in(root, extension_id, chapter_id);
+    if dir.join(".complete").is_file() {
+        return true;
+    }
+    // Also recognize chapters cached before `.complete` markers were introduced.
+    fs::read_dir(&dir)
+        .ok()
+        .into_iter()
+        .flatten()
+        .flatten()
+        .any(|entry| {
+            entry.path().is_file()
+                && !entry
+                    .file_name()
+                    .to_string_lossy()
+                    .starts_with('.')
+        })
+}
+
+pub fn is_manga_chapter_cached(extension_id: &str, chapter_id: &str) -> bool {
+    is_manga_chapter_cached_in(&manga_cache_root(), extension_id, chapter_id)
+}
+
+pub fn delete_manga_chapter_cache_in(
+    root: &Path,
+    extension_id: &str,
+    chapter_id: &str,
+) -> Result<bool, String> {
+    let dir = manga_chapter_dir_in(root, extension_id, chapter_id);
+    if !dir.exists() {
+        return Ok(false);
+    }
+    fs::remove_dir_all(&dir)
+        .map_err(|e| format!("Failed to delete cached chapter {}: {e}", dir.display()))?;
+    Ok(true)
+}
+
+pub fn delete_manga_chapter_cache(extension_id: &str, chapter_id: &str) -> Result<bool, String> {
+    delete_manga_chapter_cache_in(&manga_cache_root(), extension_id, chapter_id)
+}
+
+pub fn delete_extension_manga_cache_in(root: &Path, extension_id: &str) -> Result<usize, String> {
+    let safe_ext: String = extension_id
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' || ch == '.' { ch } else { '_' })
+        .collect();
+    let ext_dir = root.join(safe_ext);
+    if !ext_dir.exists() {
+        return Ok(0);
+    }
+    let count = fs::read_dir(&ext_dir)
+        .map_err(|e| format!("Failed to read {}: {e}", ext_dir.display()))?
+        .flatten()
+        .filter(|e| e.path().is_dir())
+        .count();
+    fs::remove_dir_all(&ext_dir)
+        .map_err(|e| format!("Failed to clear {}: {e}", ext_dir.display()))?;
+    Ok(count)
+}
+
+pub fn delete_extension_manga_cache(extension_id: &str) -> Result<usize, String> {
+    delete_extension_manga_cache_in(&manga_cache_root(), extension_id)
+}
+
+pub fn clear_all_manga_cache_in(root: &Path) -> Result<usize, String> {
+    if !root.exists() {
+        return Ok(0);
+    }
+    let mut count = 0usize;
+    for ext_entry in fs::read_dir(root)
+        .map_err(|e| format!("Failed to read {}: {e}", root.display()))?
+        .flatten()
+    {
+        if ext_entry.path().is_dir() {
+            count += fs::read_dir(ext_entry.path())
+                .ok()
+                .into_iter()
+                .flatten()
+                .flatten()
+                .filter(|e| e.path().is_dir())
+                .count();
+        }
+    }
+    fs::remove_dir_all(root)
+        .map_err(|e| format!("Failed to clear {}: {e}", root.display()))?;
+    Ok(count)
+}
+
+pub fn clear_all_manga_cache() -> Result<usize, String> {
+    clear_all_manga_cache_in(&manga_cache_root())
+}
+
 /// Download manga chapter pages into the XDG cache directory so an image viewer can open them.
 pub fn download_manga_chapter_pages(
     extension_id: &str,
@@ -308,25 +433,7 @@ pub fn download_manga_chapter_pages(
         return Err("Chapter returned 0 pages".into());
     }
 
-    let cache_root = std::env::var_os("XDG_CACHE_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .filter(|v| !v.is_empty())
-                .map(|home| PathBuf::from(home).join(".cache"))
-        })
-        .unwrap_or_else(std::env::temp_dir);
-
-    let safe_chapter: String = chapter_id
-        .chars()
-        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
-        .collect();
-    let dir = cache_root
-        .join("nitrotrack")
-        .join("manga")
-        .join(extension_id)
-        .join(safe_chapter);
+    let dir = manga_chapter_dir(extension_id, chapter_id);
     fs::create_dir_all(&dir)
         .map_err(|e| format!("Failed to create chapter cache directory: {e}"))?;
 
@@ -369,6 +476,7 @@ pub fn download_manga_chapter_pages(
             .map_err(|e| format!("Failed to write {}: {e}", file_path.display()))?;
     }
 
+    let _ = fs::write(dir.join(".complete"), b"ok");
     Ok(dir)
 }
 
@@ -625,5 +733,33 @@ mod tests {
 
         let magnet = loaded.torrent_get_magnet_link(&torrents[0]).unwrap();
         assert!(magnet.starts_with("magnet:?xt=urn:btih:"));
+    }
+
+    #[test]
+    fn manga_cache_detects_and_deletes_chapters() {
+        let dir = temp_test_dir("manga-cache");
+        let ch1 = manga_chapter_dir_in(&dir, "ext-a", "ch/1");
+        let ch2 = manga_chapter_dir_in(&dir, "ext-a", "ch/2");
+        let ch3 = manga_chapter_dir_in(&dir, "ext-b", "ch/3");
+        fs::create_dir_all(&ch1).unwrap();
+        fs::create_dir_all(&ch2).unwrap();
+        fs::create_dir_all(&ch3).unwrap();
+        fs::write(ch1.join("0001.jpg"), b"img").unwrap();
+        fs::write(ch1.join(".complete"), b"ok").unwrap();
+        fs::write(ch2.join("0001.jpg"), b"img").unwrap();
+        fs::write(ch2.join(".complete"), b"ok").unwrap();
+        fs::write(ch3.join("0001.jpg"), b"img").unwrap();
+
+        assert!(is_manga_chapter_cached_in(&dir, "ext-a", "ch/1"));
+        assert!(delete_manga_chapter_cache_in(&dir, "ext-a", "ch/1").unwrap());
+        assert!(!is_manga_chapter_cached_in(&dir, "ext-a", "ch/1"));
+        assert!(!delete_manga_chapter_cache_in(&dir, "ext-a", "ch/1").unwrap());
+
+        assert_eq!(delete_extension_manga_cache_in(&dir, "ext-a").unwrap(), 1);
+        assert!(!is_manga_chapter_cached_in(&dir, "ext-a", "ch/2"));
+        assert!(is_manga_chapter_cached_in(&dir, "ext-b", "ch/3"));
+
+        assert_eq!(clear_all_manga_cache_in(&dir).unwrap(), 1);
+        assert!(!dir.exists());
     }
 }

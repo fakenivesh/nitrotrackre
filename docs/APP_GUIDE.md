@@ -23,19 +23,30 @@ Android has a platform-specific module and is selected at compile time, but that
 │       ├── lib.rs                   Backend facade and initialization
 │       ├── anilist.rs               AniList GraphQL import and push operations
 │       ├── image_cache.rs           Persistent remote cover cache
+│       ├── extensions/
+│       │   ├── mod.rs               Provider adapters, install/load, manga cache management
+│       │   ├── manifest.rs          Manifest loading, userConfig substitution, local storage
+│       │   ├── runtime.rs           QuickJS execution and oxc TypeScript transpilation
+│       │   ├── host_api.rs          JS globals: fetch, LoadDoc, CryptoJS, preferences, console
+│       │   ├── types.rs             Seanime provider DTOs and manifest types
+│       │   └── vendor/
+│       │       └── crypto-js.min.js Bundled CryptoJS runtime
 │       └── database/
 │           ├── mod.rs               Models and database operations
 │           └── helper/
-│               └── init.rs          SQLite connection and schema
+│               └── init.rs          SQLite connection, paths, and schema migrations
 ├── ui/
 │   ├── Cargo.toml
 │   └── src/
 │       ├── main.rs                  Compile-time platform selection
 │       └── platform/
-│           ├── linux.rs             Ratatui terminal application
+│           ├── linux.rs             Ratatui terminal application and Kitty image loop
+│           ├── extensions_ui.rs     Extension Manager and Watch/Read/Torrent modals
+│           ├── manga_reader.rs      Kitty Graphics Protocol page & scrollable strip reader
 │           └── android.rs           Android placeholder entry point
 ├── docs/
-│   └── APP_GUIDE.md                 This guide
+│   ├── APP_GUIDE.md                 This guide
+│   └── SEANIME_EXTENSIONS_PLAN.md   Seanime extension integration architecture
 └── README.md
 ```
 
@@ -63,7 +74,7 @@ cargo check --manifest-path ui/Cargo.toml
 
 The Linux frontend uses Ratatui/Crossterm and embeds the backend as a library; there is no separate backend daemon or network service. The backend opens SQLite in-process at `NITROTRACK_DB` if set, otherwise `$XDG_DATA_HOME/nitrotrack/database.db` (or `~/.local/share/nitrotrack/database.db` when `XDG_DATA_HOME` is unset), falling back to `database.db` in the current directory if neither `XDG_DATA_HOME` nor `HOME` is set. This ensures launching the binary from any working directory uses the same database.
 
-For the image preview, the Linux UI invokes Kitty's `kitten icat` command. A terminal that supports Kitty's graphics protocol and a compatible `kitten` executable are needed to see rendered covers. Cover downloading and AniList API requests invoke `curl`; AniList response parsing uses `serde_json`. Import and push require internet access.
+For cover previews, the Linux UI invokes Kitty's `kitten icat` command; for in-TUI manga/manhwa strip reading, `ui/src/platform/manga_reader.rs` emits Kitty Graphics Protocol sequences directly with synchronized output (`\x1b[?2026h` / `\x1b[?2026l`). A terminal supporting Kitty's graphics protocol (plus `kitten` for covers and page mode) is needed for image rendering. Cover downloading and AniList imports invoke `curl`; AniList pushes, Seanime extension `fetch()`, and manga chapter downloads use `ureq`. Online video streaming launches `mpv`, and torrent magnets / fallback opens use `xdg-open`.
 
 ## 4. Startup and platform selection
 
@@ -92,8 +103,8 @@ The database and image cache are separate services. Cover URLs are stored as str
 
 1. Resolves the database path (`NITROTRACK_DB`, `$XDG_DATA_HOME/nitrotrack/database.db`, `~/.local/share/nitrotrack/database.db`, or `database.db`), creating parent directories if needed, and opens it.
 2. Enables SQLite foreign-key enforcement.
-3. Runs `CREATE TABLE IF NOT EXISTS` statements for the schema, including `app_settings`.
-4. Checks old `anime` and `manga` tables and adds their nullable `anilist_url` column when missing.
+3. Runs `CREATE TABLE IF NOT EXISTS` statements for the schema, including `app_settings`, `extensions`, `extension_preferences`, and `extension_media_links`.
+4. Checks existing tables and runs startup column migrations (`anime.anilist_url`, `manga.anilist_url`, and `library.anilist_dirty`).
 
 Initialization failures panic rather than being returned to the caller. There is no general migration framework; the AniList URL migration is a specific startup check. Other schema changes still need their own migration logic because `CREATE TABLE IF NOT EXISTS` does not alter an existing table.
 
@@ -108,8 +119,11 @@ The schema has a common `media` table, optional type-specific detail tables, and
 | `manga` | Manga metadata | `media_id` primary/foreign key, `total_chapters`, `total_volumes`, `publication_status`, optional `anilist_url` |
 | `novel` | Novel metadata | `media_id` primary/foreign key, `novel_format`, `total_chapters`, `total_volumes`, `total_pages` |
 | `game` | Game metadata | `media_id` primary/foreign key, `developer`, `platform`, `game_mode` |
-| `library` | A user's tracking entry for catalog media | status, score, progress and unit, total, dates, favorite, notes, `updated_at` |
+| `library` | A user's tracking entry for catalog media | status, score, progress and unit, total, dates, favorite, notes, `anilist_dirty`, `updated_at` |
 | `app_settings` | Small application settings | string `key` and `value`; currently stores the AniList client ID and access token |
+| `extensions` | Installed Seanime extensions | `id`, `name`, `ext_type`, `version`, `lang`, `language`, `manifest_uri`, `enabled`, `manifest_json` |
+| `extension_preferences` | Per-extension `userConfig` values | `(extension_id, key)` primary key, string `value` |
+| `extension_media_links` | Saved provider matches per catalog item | `(media_id, extension_id)` primary key, `provider_media_id`, `provider_title` |
 
 The allowed media types are `anime`, `manga`, `novel`, `movie`, and `game`. Movie has no dedicated detail table. Type-specific rows use `media_id` as a primary key, so each media item can have at most one row in its matching detail table. Their foreign keys cascade on deletion of the media record.
 
@@ -171,7 +185,9 @@ Keys are handled by `handle_key()` in `ui/src/platform/linux.rs`. When a prompt 
 | `I` | Anywhere | Import a public AniList user's anime and manga list by username |
 | `A` | Anywhere | Set an AniList client ID and display the authorization link |
 | `T` | Anywhere | Save or replace the AniList access token |
-| `U` | Anywhere | Push linked anime and manga library entries to AniList |
+| `U` | Anywhere | Push dirty/selected (or all from Dashboard) linked anime and manga entries to AniList in the background |
+| `E` | Anywhere | Open the Seanime Extension Manager |
+| `w` | Catalog (anime/manga) | Open Seanime Watch / Read / Torrent provider picker for selected item |
 | `c` | Catalog | Add selected media to the collection if not already present |
 | `d` | Catalog | Remove selected item from the collection; retain catalog record |
 | `D` | Catalog | Delete selected media record (its foreign-key dependents cascade) |
@@ -265,7 +281,13 @@ The client ID and access token are stored in the `app_settings` table in the act
 
 #### Push behavior and field mapping
 
-`U` submits every anime or manga item currently in the local library that has a numeric AniList media ID at the end of its `anilist_url`. Imported entries already have this link. For manually entered media, set the link using the fourth field in the `m` metadata prompt. Items with missing or unrecognized AniList URLs are skipped. AniList creates a list entry if the authenticated account does not already have one, or updates that account's existing entry.
+`U` runs asynchronously on a background worker thread and sends `SaveMediaListEntry` mutations via `ureq` (`backend/src/anilist.rs`):
+
+- Local mutations (`add_to_library`, status, score, progress edits, `mark_completed`, and updating `anilist_url`) set `library.anilist_dirty = 1`.
+- Pressing `U` pushes all dirty entries. In Catalog view, if a linked anime/manga item is selected, it is also included so pressing `U` on a single item pushes it immediately. From Dashboard when zero entries are dirty, `U` falls back to pushing all linked anime/manga entries.
+- Successful pushes clear `anilist_dirty = 0` for each synced entry.
+- Entries with `score = None` send integer `0` for `scoreRaw` (AniList rejects `null` with HTTP 400 validation errors).
+- HTTP `429` rate-limit responses wait according to `Retry-After` and retry, and `X-RateLimit-Remaining <= 2` triggers brief pacing. HTTP `401` surfaces an authorization prompt error immediately.
 
 | Nitrotrackre | AniList | Notes |
 | --- | --- | --- |
@@ -274,10 +296,10 @@ The client ID and access token are stored in the `app_settings` table in the act
 | `completed` | `COMPLETED` | |
 | `on_hold` | `PAUSED` | |
 | `dropped` | `DROPPED` | |
-| Score 0–10 | `scoreRaw` 0–100 | Local score multiplied by 10 |
+| Score 0–10 | `scoreRaw` 0–100 | Local score multiplied by 10 (`0` when unset) |
 | Progress | `progress` | Rounded to a whole episode/chapter |
 
-Push does not update totals, volumes, dates, notes, favorites, or custom lists; it does not remove remote list entries when a local item is removed. It sends all linked anime/manga library entries on every `U`, not only entries changed since the last push. AniList API calls are sequential, and the TUI waits while a push or import is running. If one push entry fails, the operation continues with the remaining entries and reports the number that succeeded plus the first error. Import again with `I` to bring remote values back into Nitrotrackre; doing so overwrites the overlapping local fields listed above.
+Push does not update totals, volumes, dates, notes, favorites, or custom lists; it does not remove remote list entries when a local item is removed. If one push entry fails, the operation reports the number that succeeded plus the first error (stopping early on `401 Unauthorized`). Import again with `I` to bring remote values back into Nitrotrackre; doing so overwrites the overlapping local fields listed above.
 
 Movie currently has no additional metadata fields, so the UI reports that there are no details for that type.
 
@@ -323,13 +345,30 @@ The UI draws a successfully cached/local image with Kitty's image protocol, size
 - The cache path follows desktop environment variables. Android may need a platform-specific cache directory and download transport before this service is suitable for an installed Android app.
 - A local path is never copied into this cache.
 
-## 8. Error handling and persistence notes
+## 8. Seanime extensions & in-TUI manga/manhwa reader
+
+Nitrotrackre supports Seanime `onlinestream-provider`, `manga-provider`, and `anime-torrent-provider` extensions (`backend/src/extensions/`). See [SEANIME_EXTENSIONS_PLAN.md](SEANIME_EXTENSIONS_PLAN.md) for the full schema and runtime design.
+
+- **Storage:** Manifests and payloads are saved under `$NITROTRACK_EXTENSIONS_DIR`, `$XDG_DATA_HOME/nitrotrack/extensions/<id>/`, or `~/.local/share/nitrotrack/extensions/<id>/`.
+- **Execution:** JavaScript runs inside QuickJS (`rquickjs`); TypeScript payloads are transpiled first with `oxc`. Extensions receive Seanime host globals (`fetch`, `LoadDoc`/`Doc`, vendored `CryptoJS`, `$getUserPreference`, `URL`/`URLSearchParams`, `FormData`, `atob`/`btoa`, `console`).
+- **Extension Manager (`E`):** Install from `manifest.json` URL or local path (`i`), toggle enabled (`Space`/`Enter`), edit preferences (`c` with `key=value`), uninstall (`d`), or clear all downloaded manga chapter caches (`x`).
+- **Watch / Read / Torrent (`w` on anime or manga):**
+  - **Online stream:** Searches/links the title, loads episodes/servers/sources, and spawns `mpv` with `--http-header-fields` and `--sub-file`, then prompts to sync progress.
+  - **Anime torrent:** Runs `smartSearch` (if supported) or `search`, resolves magnet links, copies to clipboard (`wl-copy`/`xclip`/`xsel`), and invokes `xdg-open`.
+  - **Manga / Manhwa reader (`ui/src/platform/manga_reader.rs`):**
+    - Downloads chapter pages to `$NITROTRACK_MANGA_CACHE_DIR` / `$XDG_CACHE_HOME/nitrotrack/manga/<ext-id>/<chapter>/` (writing a `.complete` marker when all pages finish).
+    - Auto-detects tall webtoon/manhwa strips (`height > width * 2.2`) to open in **continuous vertical Scroll mode**, while standard pages default to **Page mode** (`m` toggles modes).
+    - Strip mode normalizes segments to the median chapter width, crops a viewport-matched slice, and renders raw RGB frames atomically via Kitty Graphics Protocol (`a=T,f=24,i=4242,r=<rows>,C=1,q=2`) inside synchronized output (`\x1b[?2026h`…`\x1b[?2026l`) for flicker-free scrolling with 1:1 aspect ratio. `+`/`-` adjusts centered column width (`25%`–`100%`).
+    - Automatically pre-downloads the next chapter in the background while reading; `]`/`[` switches chapters immediately when cached.
+    - In the chapter list (`ChapterList`), cached chapters are tagged `[cached]`; `d` deletes the selected chapter's cache and `D` clears all cached chapters for that extension.
+
+## 9. Error handling and persistence notes
 
 Database query/update errors generally appear as text in the UI's bottom status line. Some read-only dashboard/catalog reads use defaults on errors (for example, an empty list or zero count), so a database problem may appear as missing data rather than a blocking dialog. Backend initialization currently panics if opening the database or applying schema creation fails.
 
 The UI sends no telemetry and has no Nitrotrackre-operated account/server component. When the user invokes AniList import or push, the app sends the corresponding GraphQL request to AniList; push requests include the stored bearer token. Catalog, collection state, and AniList OAuth settings persist in SQLite. The access token is stored as plaintext in the active database file, so that file should be protected as a credential. Remote covers persist in the filesystem cache, while local covers remain at their original paths. The cache is safe to reuse between launches when the same cache root and URL are used.
 
-## 9. Extending the application
+## 10. Extending the application
 
 ### Add a backend operation
 
@@ -347,15 +386,19 @@ Keep platform-specific dependencies under target-specific dependency sections in
 
 `ui/README.md` contains older usage notes and may not reflect every current control or implementation detail. For behavior, this guide and the current source are authoritative; when changing the frontend, update the key handling, help footer, and documentation together.
 
-## 10. Source map
+## 11. Source map
 
 | Concern | Source |
 | --- | --- |
 | Platform selection and executable entry | `ui/src/main.rs` |
 | Linux application state, prompts, actions, dashboard, catalog, cover rendering | `ui/src/platform/linux.rs` |
+| Seanime extension manager and Watch/Read/Torrent TUI flows | `ui/src/platform/extensions_ui.rs` |
+| Kitty Graphics Protocol page & scrollable manhwa strip reader | `ui/src/platform/manga_reader.rs` |
 | Android placeholder | `ui/src/platform/android.rs` |
 | Backend assembly | `backend/src/lib.rs` |
+| AniList GraphQL import and rate-limited push | `backend/src/anilist.rs` |
+| Seanime extension manager, manifest loader, JS/TS runtime, host APIs | `backend/src/extensions/*` |
 | Cache path and remote fetch | `backend/src/image_cache.rs` |
 | Database structs and CRUD/query behavior | `backend/src/database/mod.rs` |
-| SQLite opening and schema | `backend/src/database/helper/init.rs` |
+| SQLite opening, XDG path resolution, and schema migrations | `backend/src/database/helper/init.rs` |
 | Crate dependencies | `backend/Cargo.toml`, `ui/Cargo.toml` |

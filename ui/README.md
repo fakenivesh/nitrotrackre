@@ -4,11 +4,20 @@ This crate is the Linux terminal interface for Nitrotrack. It provides a dashboa
 
 ## Run the application
 
-Run the UI from this directory:
+Run the UI from this directory (or build a release binary to install into `/bin/`):
 
 ```sh
 cargo run
 ```
+
+To build and install globally:
+
+```sh
+cargo build --release
+sudo cp target/release/ui /bin/ui
+```
+
+Data is stored at `$NITROTRACK_DB`, `$XDG_DATA_HOME/nitrotrack/database.db`, or `~/.local/share/nitrotrack/database.db`, so running from any directory uses the same database.
 
 The UI currently targets Linux. It starts on the Dashboard. Use `1` through `7` to switch between Dashboard, All media, and separate Anime, Manga, Novel, Movie, and Game tabs. The All view combines the media catalog with collection management. `Tab` cycles through these views, and `q` or `Esc` exits.
 
@@ -67,12 +76,27 @@ The All view combines collection management with the media catalog. Press `x` or
 | `+` / `-` / `s` | All media | Adjust progress / cycle status |
 | `C` / `P` | All media | Mark complete / planned |
 | `v` / `n` / `b` | All media | Edit score / notes / dates |
+| `w` | All media (anime/manga) | Watch stream, read manga, or search torrents via Seanime extensions |
+| `E` | Any | Open Seanime Extension Manager |
+| `I` / `A` / `T` / `U` | Any | AniList import / client ID / token / background push |
 | `X` | All media | Clear the collection |
 
 The footer in each view lists its view-specific controls.
+
+## Seanime Extensions & Manga Reader
+
+Press `E` anywhere to install (`i` with a `manifest.json` URL or local path), toggle (`Space`/`Enter`), configure (`c` with `key=value`), remove (`d`), or clear all downloaded manga chapters (`x`). Supports `onlinestream-provider`, `manga-provider`, and `anime-torrent-provider`.
+
+Press `w` on an anime or manga entry in the catalog to pick an enabled provider:
+- **Anime (`onlinestream-provider`):** picks episode/server/quality and launches `mpv` with required HTTP headers and subtitles, then prompts to update local progress.
+- **Anime torrents (`anime-torrent-provider`):** runs `smartSearch` (or `search`) and opens the resolved magnet URI via `xdg-open` (copying to clipboard if `wl-copy`/`xclip`/`xsel` is installed).
+- **Manga/Manhwa (`manga-provider`):**
+  - In the chapter list, press `Enter` to read, `d` to delete the selected chapter's cache, or `D` to delete all cached chapters for that extension. Cached chapters are marked `[cached]`.
+  - Opening a chapter opens the in-TUI Kitty Graphics Protocol reader and automatically pre-downloads the next chapter in the background.
+  - **Reader controls:** `j`/`k` or `↓`/`↑` scroll smoothly (or turn pages in Page mode); `Space`/`PageDown`/`l`/`→` and `Backspace`/`PageUp`/`h`/`←` jump ~75% of a screen; `+`/`-` adjust strip column width (`25%`–`100%`); `m` toggles Scroll vs. Page mode; `g`/`G` jump to top/bottom; `[`/`]` switch chapters; `c` returns to chapter list; `o` opens externally; `r` redraws; `q`/`Esc` exits to the progress prompt.
 
 ## AniList
 
 Press `I` and enter a public AniList username to import anime and manga entries. Import is manual and may replace the matching local item's status, progress, and score with the values from AniList.
 
-To push edits back, create an AniList API application with redirect URL `https://anilist.co/api/v2/oauth/pin`. Press `A` and enter its client ID, open the authorization URL shown by Nitrotrackre, and approve access. Then press `T` and paste the access token from AniList. Press `U` to push every linked anime and manga item in the local collection. The token is saved in the local SQLite database as plaintext. Push requires internet access and `curl`; entries without an AniList URL are skipped. Push is manual, does not delete remote entries, and does not sync fields other than status, score, and progress. See the [application guide](../docs/APP_GUIDE.md#anilist-import-and-push) for setup, mappings, and limitations.
+To push edits back, create an AniList API application with redirect URL `https://anilist.co/api/v2/oauth/pin`. Press `A` and enter its client ID, open the authorization URL shown by Nitrotrackre, and approve access. Then press `T` and paste the access token from AniList. Press `U` to push linked anime and manga changes in the background (tracks locally modified items, pushes the selected item in Catalog view if unmodified, and handles AniList rate limits). Token is saved in the local SQLite database as plaintext. Import and push require internet access; `fetch_user_list` uses `curl` and `push_entry` uses `ureq`. Entries without an AniList URL are skipped. Push is manual, does not delete remote entries, and does not sync fields other than status, score, and progress. See the [application guide](../docs/APP_GUIDE.md#anilist-import-and-push) for setup, mappings, and limitations.

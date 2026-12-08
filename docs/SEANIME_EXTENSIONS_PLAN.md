@@ -1,6 +1,6 @@
-# Seanime Extensions Integration Plan for Nitrotrackre
+# Seanime Extensions Architecture & Implementation
 
-This document defines the architecture, data models, runtime shims, and phased implementation plan for running **Seanime** extensions inside **Nitrotrackre**.
+This document defines the architecture, data models, runtime shims, and UI workflows for running **Seanime** extensions inside **Nitrotrackre**.
 
 ## 1. Supported Scope
 
@@ -108,18 +108,21 @@ backend/src/extensions/
 
 ---
 
-## 5. Linux TUI Workflow (`ui/src/platform/linux.rs`)
+## 5. Linux TUI Workflow (`ui/src/platform/extensions_ui.rs`, `manga_reader.rs`)
 
 1. **Extension Management (`E`):**
-   - Modal overlay / prompt to list installed extensions, install from a `manifest.json` URL or local path, enable/disable, edit user config values, or remove an extension.
+   - Modal list to install from a `manifest.json` URL or local path (`i`), toggle enable/disable (`Space`/`Enter`), edit user config values (`c`), remove an extension (`d`), or clear all downloaded manga caches (`x`).
 2. **Watch / Read / Torrent Action (`w` on a catalog/library item):**
    - Runs provider operations on a background thread over `mpsc` so the TUI stays responsive.
    - **Anime (`onlinestream-provider`):**
-     - Choose extension -> reuse linked `provider_media_id` or pick from `search()` -> pick episode (defaults to next episode `floor(progress) + 1`) -> pick server/quality -> launch `mpv` with stream URL, `--http-header-fields`, and `--sub-file` -> prompt/confirm `+1` episode progress update on exit.
-   - **Manga (`manga-provider`):**
-     - Choose extension -> reuse link or pick from `search()` -> pick chapter -> download `ChapterPage` images with page `headers` into cache -> open page directory with an available viewer (`imv` / `feh` / `sxiv` / `xdg-open`) -> offer `+1` chapter progress update.
+     - Choose extension -> reuse linked `provider_media_id` or pick from `search()` -> pick episode (defaults to next episode `floor(progress) + 1`) -> pick server/quality -> launch `mpv` with stream URL, `--http-header-fields`, and `--sub-file` -> prompt to sync episode progress on exit.
+   - **Manga / Manhwa (`manga-provider`):**
+     - Choose extension -> reuse link or pick from `search()` -> pick chapter (`[cached]` indicates local cache; `d` deletes selected chapter cache; `D` clears all cached chapters for that provider).
+     - Downloads `ChapterPage` images with page `headers` into `$XDG_CACHE_HOME/nitrotrack/manga/<ext-id>/<chapter>/` (writing `.complete` on completion) and opens the in-TUI reader (`manga_reader.rs`).
+     - Automatically pre-downloads the next chapter in the background while reading; `]`/`[` switches chapters.
+     - Tall strips (`height > width * 2.2`) auto-open in continuous vertical **Scroll mode** rendered atomically via Kitty Graphics Protocol (`a=T,f=24,i=4242,r=<rows>,C=1,q=2`) inside synchronized output (`\x1b[?2026h`…`\x1b[?2026l`) with auto portrait column width (`+`/`-` zoom) and `m` to toggle **Page mode**.
    - **Anime Torrents (`anime-torrent-provider`):**
-     - Choose extension -> `smartSearch()` (if `canSmartSearch`) or `search()` -> pick torrent -> resolve `getTorrentMagnetLink()` -> open magnet URI via `xdg-open` (or display/copy it).
+     - Choose extension -> `smartSearch()` (if `canSmartSearch`) or `search()` -> pick torrent -> resolve `getTorrentMagnetLink()` -> copy to clipboard (`wl-copy`/`xclip`/`xsel`) and open magnet URI via `xdg-open`.
 
 ---
 

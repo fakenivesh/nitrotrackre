@@ -1,4 +1,5 @@
 use std::{
+    collections::HashSet,
     path::PathBuf,
     process::{Command, Stdio},
     sync::mpsc::{self, Receiver, Sender, TryRecvError},
@@ -11,8 +12,9 @@ use backend::{
         AnimeTorrent, AnimeTorrentSearchOptions, AnimeTorrentSmartSearchOptions, ChapterDetails,
         EpisodeDetails, EpisodeServer, LoadedExtension, MangaSearchOptions, MangaSearchResult,
         OnlineStreamSearchOptions, OnlineStreamSearchResult, VideoSource, build_extension_media,
-        download_manga_chapter_pages, install_extension, load_extension, manifest,
-        uninstall_extension,
+        clear_all_manga_cache, delete_extension_manga_cache, delete_manga_chapter_cache,
+        download_manga_chapter_pages, install_extension, is_manga_chapter_cached, load_extension,
+        manga_chapter_dir, manifest, uninstall_extension,
     },
 };
 use crossterm::event::{KeyCode, KeyEvent};
@@ -142,6 +144,12 @@ pub enum ExtWorkerResult {
         chapter_idx: usize,
         result: Result<PathBuf, String>,
     },
+    ChapterPrefetched {
+        extension_id: String,
+        chapter_id: String,
+        chapter_label: String,
+        result: Result<PathBuf, String>,
+    },
     Torrents {
         ctx: ActionContext,
         result: Result<Vec<AnimeTorrent>, String>,
@@ -156,6 +164,8 @@ pub struct ExtensionsUi {
     pub modal: Option<ExtModal>,
     tx: Sender<ExtWorkerResult>,
     rx: Receiver<ExtWorkerResult>,
+    prefetching: Option<(String, String)>,
+    prefetched: HashSet<(String, String)>,
 }
 
 pub enum MangaRenderTarget {
@@ -178,6 +188,8 @@ impl ExtensionsUi {
             modal: None,
             tx,
             rx,
+            prefetching: None,
+            prefetched: HashSet::new(),
         }
     }
 
@@ -467,6 +479,9 @@ impl ExtensionsUi {
                         ReaderMode::Strip => "scroll mode",
                         ReaderMode::Page => "page mode",
                     };
+                    self.prefetched
+                        .insert((ctx.extension.id.clone(), chapters[chapter_idx].id.clone()));
+                    self.maybe_prefetch_next_chapter(&ctx, &chapters, chapter_idx);
                     self.modal = Some(ExtModal::MangaReader {
                         ctx,
                         chapters,
@@ -485,6 +500,27 @@ impl ExtensionsUi {
                     format!("Failed to fetch chapter pages: {err}")
                 }
             },
+            ExtWorkerResult::ChapterPrefetched {
+                extension_id,
+                chapter_id,
+                chapter_label,
+                result,
+            } => {
+                if self.prefetching.as_ref() == Some(&(extension_id.clone(), chapter_id.clone())) {
+                    self.prefetching = None;
+                }
+                match result {
+                    Ok(_) => {
+                        self.prefetched.insert((extension_id, chapter_id));
+                        if self.is_reader_open() {
+                            format!("Auto-downloaded Chapter {chapter_label}")
+                        } else {
+                            "Ready".into()
+                        }
+                    }
+                    Err(err) => format!("Next chapter auto-download failed: {err}"),
+                }
+            }
             ExtWorkerResult::Torrents { ctx, result } => match result {
                 Ok(torrents) if torrents.is_empty() => {
                     self.modal = Some(ExtModal::CustomSearchQuery {
@@ -648,6 +684,25 @@ impl ExtensionsUi {
                         selected,
                     });
                     None
+                }
+                KeyCode::Char('x') => {
+                    match clear_all_manga_cache() {
+                        Ok(count) => {
+                            self.prefetched.clear();
+                            self.modal = Some(ExtModal::Manager {
+                                extensions,
+                                selected,
+                            });
+                            return Some(format!("Deleted {count} downloaded manga chapter(s)"));
+                        }
+                        Err(err) => {
+                            self.modal = Some(ExtModal::Manager {
+                                extensions,
+                                selected,
+                            });
+                            return Some(err);
+                        }
+                    }
                 }
                 KeyCode::Char('d') | KeyCode::Backspace => {
                     if let Some(ext) = extensions.get(selected).cloned() {
@@ -1119,9 +1174,42 @@ impl ExtensionsUi {
                     });
                     None
                 }
+                KeyCode::Char('d') | KeyCode::Backspace => {
+                    let msg = if let Some(ch) = chapters.get(selected) {
+                        self.prefetched
+                            .remove(&(ctx.extension.id.clone(), ch.id.clone()));
+                        match delete_manga_chapter_cache(&ctx.extension.id, &ch.id) {
+                            Ok(true) => format!("Deleted cached Chapter {}", ch.chapter),
+                            Ok(false) => format!("Chapter {} is not cached locally", ch.chapter),
+                            Err(err) => err,
+                        }
+                    } else {
+                        "No chapter selected".into()
+                    };
+                    self.modal = Some(ExtModal::ChapterList {
+                        ctx,
+                        chapters,
+                        selected,
+                    });
+                    Some(msg)
+                }
+                KeyCode::Char('D') => {
+                    let ext_id = ctx.extension.id.clone();
+                    self.prefetched.retain(|(id, _)| id != &ext_id);
+                    let msg = match delete_extension_manga_cache(&ext_id) {
+                        Ok(count) => format!("Deleted {count} downloaded chapter(s) for {}", ctx.extension.name),
+                        Err(err) => err,
+                    };
+                    self.modal = Some(ExtModal::ChapterList {
+                        ctx,
+                        chapters,
+                        selected,
+                    });
+                    Some(msg)
+                }
                 KeyCode::Enter => {
                     if !chapters.is_empty() {
-                        self.spawn_open_chapter(ctx, chapters, selected);
+                        self.open_or_download_chapter(ctx, chapters, selected);
                     }
                     None
                 }
@@ -1348,7 +1436,7 @@ impl ExtensionsUi {
                 KeyCode::Char(']') | KeyCode::Char('[') => {
                     let next_step = key.code == KeyCode::Char(']');
                     if let Some(target_idx) = adjacent_chapter_index(&chapters, chapter_idx, next_step) {
-                        self.spawn_open_chapter(ctx, chapters, target_idx);
+                        self.open_or_download_chapter(ctx, chapters, target_idx);
                         return None;
                     }
                     self.modal = Some(ExtModal::MangaReader {
@@ -1616,6 +1704,75 @@ impl ExtensionsUi {
         });
     }
 
+    fn open_or_download_chapter(
+        &mut self,
+        ctx: ActionContext,
+        chapters: Vec<ChapterDetails>,
+        chapter_idx: usize,
+    ) {
+        let Some(chapter) = chapters.get(chapter_idx) else {
+            return;
+        };
+        if is_manga_chapter_cached(&ctx.extension.id, &chapter.id) {
+            let dir = manga_chapter_dir(&ctx.extension.id, &chapter.id);
+            let pages = collect_sorted_pages(&dir);
+            if !pages.is_empty() {
+                self.prefetched
+                    .insert((ctx.extension.id.clone(), chapter.id.clone()));
+                self.maybe_prefetch_next_chapter(&ctx, &chapters, chapter_idx);
+                let reader = MangaReaderState::new(pages);
+                self.modal = Some(ExtModal::MangaReader {
+                    ctx,
+                    chapters,
+                    chapter_idx,
+                    chapter_dir: dir,
+                    reader,
+                });
+                return;
+            }
+        }
+        self.spawn_open_chapter(ctx, chapters, chapter_idx);
+    }
+
+    fn maybe_prefetch_next_chapter(
+        &mut self,
+        ctx: &ActionContext,
+        chapters: &[ChapterDetails],
+        chapter_idx: usize,
+    ) {
+        let Some(next_idx) = adjacent_chapter_index(chapters, chapter_idx, true) else {
+            return;
+        };
+        let Some(next_ch) = chapters.get(next_idx) else {
+            return;
+        };
+        let key = (ctx.extension.id.clone(), next_ch.id.clone());
+        if self.prefetched.contains(&key)
+            || self.prefetching.as_ref() == Some(&key)
+            || is_manga_chapter_cached(&ctx.extension.id, &next_ch.id)
+        {
+            self.prefetched.insert(key);
+            return;
+        }
+        self.prefetching = Some(key);
+        let tx = self.tx.clone();
+        let loaded = ctx.loaded.clone();
+        let ext_id = ctx.extension.id.clone();
+        let ch_id = next_ch.id.clone();
+        let ch_label = next_ch.chapter.clone();
+        std::thread::spawn(move || {
+            let result = loaded
+                .manga_find_chapter_pages(&ch_id)
+                .and_then(|pages| download_manga_chapter_pages(&ext_id, &ch_id, &pages));
+            let _ = tx.send(ExtWorkerResult::ChapterPrefetched {
+                extension_id: ext_id,
+                chapter_id: ch_id,
+                chapter_label: ch_label,
+                result,
+            });
+        });
+    }
+
     fn spawn_open_chapter(
         &mut self,
         ctx: ActionContext,
@@ -1689,7 +1846,7 @@ impl ExtensionsUi {
                 render_selectable_list(
                     frame,
                     area,
-                    " Seanime Extensions (i install · Space toggle · c config · d remove · Esc close) ",
+                    " Seanime Extensions (i install · Space toggle · c config · d remove · x clear manga cache · Esc close) ",
                     items,
                     *selected,
                 );
@@ -1867,13 +2024,18 @@ impl ExtensionsUi {
                         } else {
                             format!(" [{}]", ch.language)
                         };
-                        ListItem::new(format!("Ch. {} — {}{}", ch.chapter, ch.title, lang))
+                        let cached = if is_manga_chapter_cached(&ctx.extension.id, &ch.id) {
+                            " [cached]"
+                        } else {
+                            ""
+                        };
+                        ListItem::new(format!("Ch. {} — {}{}{}", ch.chapter, ch.title, lang, cached))
                     })
                     .collect();
                 render_selectable_list(
                     frame,
                     area,
-                    &format!(" {} — Chapters (Enter read · s re-search · Esc close) ", ctx.title),
+                    &format!(" {} — Chapters (Enter read · d del cache · D clear all · s re-search · Esc close) ", ctx.title),
                     items,
                     *selected,
                 );
@@ -1896,22 +2058,37 @@ impl ExtensionsUi {
                     .unwrap_or((full.width, full.height, 0, 0));
                 let reader_area = reader.strip_viewport_rect(full, cols, rows, px_w, px_h);
                 let eff_pct = reader.effective_width_pct(full, cols, rows, px_w, px_h);
+                let next_status = adjacent_chapter_index(chapters, *chapter_idx, true)
+                    .and_then(|idx| chapters.get(idx))
+                    .map(|next_ch| {
+                        let key = (ctx.extension.id.clone(), next_ch.id.clone());
+                        if self.prefetched.contains(&key) || is_manga_chapter_cached(&key.0, &key.1) {
+                            " · next ready"
+                        } else if self.prefetching.as_ref() == Some(&key) {
+                            " · downloading next…"
+                        } else {
+                            ""
+                        }
+                    })
+                    .unwrap_or("");
                 let title = match reader.mode {
                     ReaderMode::Strip => format!(
-                        " {} · Ch. {} · {}% ({}/{}) [Scroll {}%] ",
+                        " {} · Ch. {} · {}% ({}/{}) [Scroll {}%]{} ",
                         ctx.title,
                         ch_label,
                         reader.scroll_percent(),
                         reader.current_segment_index() + 1,
                         reader.pages.len(),
-                        eff_pct
+                        eff_pct,
+                        next_status
                     ),
                     ReaderMode::Page => format!(
-                        " {} · Ch. {} · Page {}/{} [Page] ",
+                        " {} · Ch. {} · Page {}/{} [Page]{} ",
                         ctx.title,
                         ch_label,
                         reader.page_idx + 1,
-                        reader.pages.len()
+                        reader.pages.len(),
+                        next_status
                     ),
                 };
                 frame.render_widget(
@@ -2033,6 +2210,7 @@ fn collect_sorted_pages(dir: &PathBuf) -> Vec<PathBuf> {
         .into_iter()
         .flatten()
         .flatten()
+        .filter(|e| !e.file_name().to_string_lossy().starts_with('.'))
         .map(|e| e.path())
         .filter(|p| p.is_file())
         .collect();
