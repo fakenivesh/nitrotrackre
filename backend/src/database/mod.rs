@@ -40,7 +40,32 @@ pub struct AniListSyncEntry {
     pub progress: f64,
 }
 
+#[derive(Debug, Clone)]
+pub struct InstalledExtension {
+    pub id: String,
+    pub name: String,
+    pub ext_type: String,
+    pub version: String,
+    pub lang: String,
+    pub language: String,
+    pub manifest_uri: String,
+    pub enabled: bool,
+    pub manifest_json: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct ExtensionMediaLink {
+    pub media_id: i64,
+    pub extension_id: String,
+    pub provider_media_id: String,
+    pub provider_title: Option<String>,
+}
+
 // ===========================
+pub fn extensions_dir() -> std::path::PathBuf {
+    helper::init::extensions_dir()
+}
+
 pub struct Database {
     database: Connection,
 }
@@ -391,6 +416,9 @@ impl Database {
     pub fn get_library_item(&self, library_id: i64) -> Result<Option<LibraryItem>> {
         self.database.query_row("SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id WHERE l.id=?1", [library_id], Self::library_item_from_row).optional()
     }
+    pub fn get_library_by_media(&self, media_id: i64) -> Result<Option<LibraryItem>> {
+        self.database.query_row("SELECT l.id, m.id, m.type, m.title, l.status, l.score, l.progress, l.total_progress, l.progress_unit, CASE WHEN l.total_progress > 0 THEN ROUND(l.progress * 100.0 / l.total_progress, 1) ELSE NULL END, l.is_favorite, l.notes FROM library l JOIN media m ON m.id=l.media_id WHERE l.media_id=?1", [media_id], Self::library_item_from_row).optional()
+    }
 
     fn library_item_from_row(row: &rusqlite::Row<'_>) -> Result<LibraryItem> {
         Ok(LibraryItem {
@@ -593,6 +621,157 @@ impl Database {
         statement
             .query_map([limit as i64], Self::library_item_from_row)?
             .collect()
+    }
+
+    // =========================================================================
+    // Seanime extensions
+
+    pub fn upsert_extension(&self, ext: &InstalledExtension) -> Result<()> {
+        self.database.execute(
+            "INSERT INTO extensions (id, name, ext_type, version, lang, language, manifest_uri, enabled, manifest_json, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, CURRENT_TIMESTAMP)
+             ON CONFLICT(id) DO UPDATE SET
+                name = excluded.name,
+                ext_type = excluded.ext_type,
+                version = excluded.version,
+                lang = excluded.lang,
+                language = excluded.language,
+                manifest_uri = excluded.manifest_uri,
+                enabled = excluded.enabled,
+                manifest_json = excluded.manifest_json,
+                updated_at = CURRENT_TIMESTAMP",
+            params![
+                ext.id,
+                ext.name,
+                ext.ext_type,
+                ext.version,
+                ext.lang,
+                ext.language,
+                ext.manifest_uri,
+                if ext.enabled { 1 } else { 0 },
+                ext.manifest_json
+            ],
+        )?;
+        Ok(())
+    }
+
+    pub fn list_extensions(&self, ext_type: Option<&str>) -> Result<Vec<InstalledExtension>> {
+        let sql = if ext_type.is_some() {
+            "SELECT id, name, ext_type, version, lang, language, manifest_uri, enabled, manifest_json FROM extensions WHERE ext_type = ?1 ORDER BY name COLLATE NOCASE"
+        } else {
+            "SELECT id, name, ext_type, version, lang, language, manifest_uri, enabled, manifest_json FROM extensions ORDER BY ext_type, name COLLATE NOCASE"
+        };
+        let mut statement = self.database.prepare(sql)?;
+        let mapper = |r: &rusqlite::Row<'_>| {
+            Ok(InstalledExtension {
+                id: r.get(0)?,
+                name: r.get(1)?,
+                ext_type: r.get(2)?,
+                version: r.get(3)?,
+                lang: r.get(4)?,
+                language: r.get(5)?,
+                manifest_uri: r.get(6)?,
+                enabled: r.get::<_, i64>(7)? != 0,
+                manifest_json: r.get(8)?,
+            })
+        };
+        match ext_type {
+            Some(kind) => statement.query_map([kind], mapper)?.collect(),
+            None => statement.query_map([], mapper)?.collect(),
+        }
+    }
+
+    pub fn get_extension(&self, id: &str) -> Result<Option<InstalledExtension>> {
+        self.database
+            .query_row(
+                "SELECT id, name, ext_type, version, lang, language, manifest_uri, enabled, manifest_json FROM extensions WHERE id = ?1",
+                [id],
+                |r| {
+                    Ok(InstalledExtension {
+                        id: r.get(0)?,
+                        name: r.get(1)?,
+                        ext_type: r.get(2)?,
+                        version: r.get(3)?,
+                        lang: r.get(4)?,
+                        language: r.get(5)?,
+                        manifest_uri: r.get(6)?,
+                        enabled: r.get::<_, i64>(7)? != 0,
+                        manifest_json: r.get(8)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn set_extension_enabled(&self, id: &str, enabled: bool) -> Result<bool> {
+        Ok(self.database.execute(
+            "UPDATE extensions SET enabled = ?1, updated_at = CURRENT_TIMESTAMP WHERE id = ?2",
+            params![if enabled { 1 } else { 0 }, id],
+        )? > 0)
+    }
+
+    pub fn delete_extension(&self, id: &str) -> Result<bool> {
+        Ok(self
+            .database
+            .execute("DELETE FROM extensions WHERE id = ?1", [id])?
+            > 0)
+    }
+
+    pub fn set_extension_preference(&self, extension_id: &str, key: &str, value: &str) -> Result<()> {
+        self.database.execute(
+            "INSERT INTO extension_preferences (extension_id, key, value) VALUES (?1, ?2, ?3)
+             ON CONFLICT(extension_id, key) DO UPDATE SET value = excluded.value",
+            params![extension_id, key, value],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_extension_preferences(&self, extension_id: &str) -> Result<Vec<(String, String)>> {
+        let mut statement = self.database.prepare(
+            "SELECT key, value FROM extension_preferences WHERE extension_id = ?1 ORDER BY key",
+        )?;
+        statement
+            .query_map([extension_id], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect()
+    }
+
+    pub fn set_extension_media_link(
+        &self,
+        media_id: i64,
+        extension_id: &str,
+        provider_media_id: &str,
+        provider_title: Option<&str>,
+    ) -> Result<()> {
+        self.database.execute(
+            "INSERT INTO extension_media_links (media_id, extension_id, provider_media_id, provider_title)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(media_id, extension_id) DO UPDATE SET
+                provider_media_id = excluded.provider_media_id,
+                provider_title = excluded.provider_title",
+            params![media_id, extension_id, provider_media_id, provider_title],
+        )?;
+        Ok(())
+    }
+
+    pub fn get_extension_media_link(
+        &self,
+        media_id: i64,
+        extension_id: &str,
+    ) -> Result<Option<ExtensionMediaLink>> {
+        self.database
+            .query_row(
+                "SELECT media_id, extension_id, provider_media_id, provider_title FROM extension_media_links WHERE media_id = ?1 AND extension_id = ?2",
+                params![media_id, extension_id],
+                |r| {
+                    Ok(ExtensionMediaLink {
+                        media_id: r.get(0)?,
+                        extension_id: r.get(1)?,
+                        provider_media_id: r.get(2)?,
+                        provider_title: r.get(3)?,
+                    })
+                },
+            )
+            .optional()
     }
     pub fn get_favorites(&self) -> Result<Vec<LibraryItem>> {
         self.get_library_filtered(None, None, true)

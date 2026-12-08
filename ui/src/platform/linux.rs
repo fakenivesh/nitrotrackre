@@ -7,6 +7,9 @@ use std::{
 };
 
 use backend::{Backend, database::LibraryItem};
+
+#[path = "extensions_ui.rs"]
+mod extensions_ui;
 use crossterm::{
     event::{self, Event, KeyCode, KeyEvent},
     execute,
@@ -70,6 +73,7 @@ struct App {
     cover_fetch_rx: Receiver<CoverFetchResult>,
     pending_covers: HashSet<String>,
     failed_covers: HashMap<String, String>,
+    ext_ui: extensions_ui::ExtensionsUi,
 }
 
 struct CoverFetchResult {
@@ -114,10 +118,14 @@ fn app_loop(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> io::Result
         cover_fetch_rx,
         pending_covers: HashSet::new(),
         failed_covers: HashMap::new(),
+        ext_ui: extensions_ui::ExtensionsUi::new(),
     };
     loop {
         app.refresh();
         poll_cover_fetches(&mut app);
+        if let Some(msg) = app.ext_ui.poll(&app.backend) {
+            app.message = msg;
+        }
         terminal.draw(|frame| draw(frame, &app))?;
         render_selected_cover(&mut app, terminal)?;
         if event::poll(Duration::from_millis(200))? {
@@ -646,6 +654,12 @@ fn activate_tab(app: &mut App, tab: usize) {
 }
 
 fn handle_key(app: &mut App, key: KeyEvent) -> bool {
+    if app.ext_ui.is_open() {
+        if let Some(msg) = app.ext_ui.handle_key(&app.backend, key) {
+            app.message = msg;
+        }
+        return false;
+    }
     if app.prompt.is_some() {
         match key.code {
             KeyCode::Esc => {
@@ -676,6 +690,22 @@ fn handle_key(app: &mut App, key: KeyEvent) -> bool {
         }
         KeyCode::Up | KeyCode::Char('k') => app.selected = app.selected.saturating_sub(1),
         KeyCode::Char('/') => app.prompt(Prompt::Search),
+        KeyCode::Char('E') => {
+            app.message = app.ext_ui.open_manager(&app.backend);
+        }
+        KeyCode::Char('w') if app.view == View::Catalog => {
+            if let Some((id, kind, title, year)) = app.catalog.get(app.selected).cloned() {
+                let progress = app
+                    .library
+                    .iter()
+                    .find(|item| item.media_id == id)
+                    .map(|item| item.progress)
+                    .unwrap_or(0.0);
+                app.message = app
+                    .ext_ui
+                    .open_media_actions(&app.backend, id, kind, title, year, progress);
+            }
+        }
         KeyCode::Char('I') => app.prompt(Prompt::AniListSync),
         KeyCode::Char('A') => app.prompt(Prompt::AniListClientId),
         KeyCode::Char('T') => app.prompt(Prompt::AniListToken),
@@ -937,11 +967,11 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         View::Catalog => draw_catalog(frame, app, areas[1]),
     }
     let (help_first, help_second, help_third) = match app.view {
-        View::Dashboard => ("g random pick · I import · A authorize · T token · U push to AniList · Tab / 1–7 switch views", "", "q quit"),
+        View::Dashboard => ("g random pick · E extensions · I import · A authorize · T token · U push to AniList · Tab / 1–7 switch views", "", "q quit"),
         View::Catalog => (
             "x type · h status · F favorites · l membership · o sort · O order · / search",
-            "a add · c/d collection · e rename · m metadata · u cover · s status · I import · A auth · T token · U push",
-            "C complete · P plan · f favorite · +/- · p/t/r progress · v score · n notes · b dates · X clear",
+            "w watch/read · E extensions · a add · c/d collection · e rename · m metadata · u cover · s status · I import",
+            "C complete · P plan · f favorite · +/- · p/t/r progress · v score · n notes · b dates · A/T/U AniList · X clear",
         ),
     };
     let footer = Layout::default()
@@ -1016,6 +1046,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             area,
         );
     }
+    app.ext_ui.draw(frame);
 }
 
 fn draw_dashboard(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
@@ -1352,7 +1383,7 @@ fn render_selected_cover(
     app: &mut App,
     terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
 ) -> io::Result<()> {
-    let selected_cover = if app.view == View::Catalog && app.prompt.is_none() {
+    let selected_cover = if app.view == View::Catalog && app.prompt.is_none() && !app.ext_ui.is_open() {
         app.selected_catalog().and_then(|(id, _, _)| {
             app.backend
                 .database

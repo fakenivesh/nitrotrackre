@@ -8,6 +8,10 @@ fn non_empty_env(name: &str) -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
+fn data_root_with_env(xdg_data_home: Option<PathBuf>, home: Option<PathBuf>) -> Option<PathBuf> {
+    xdg_data_home.or_else(|| home.map(|dir| dir.join(".local").join("share")))
+}
+
 fn resolve_database_path(
     nitrotrack_db: Option<PathBuf>,
     xdg_data_home: Option<PathBuf>,
@@ -17,10 +21,20 @@ fn resolve_database_path(
         return path;
     }
 
-    let data_root = xdg_data_home.or_else(|| home.map(|dir| dir.join(".local").join("share")));
-    match data_root {
+    match data_root_with_env(xdg_data_home, home) {
         Some(root) => root.join("nitrotrack").join("database.db"),
         None => PathBuf::from("database.db"),
+    }
+}
+
+/// Resolve the directory used to store installed Seanime extensions.
+pub fn extensions_dir() -> PathBuf {
+    if let Some(dir) = non_empty_env("NITROTRACK_EXTENSIONS_DIR") {
+        return dir;
+    }
+    match data_root_with_env(non_empty_env("XDG_DATA_HOME"), non_empty_env("HOME")) {
+        Some(root) => root.join("nitrotrack").join("extensions"),
+        None => PathBuf::from("extensions"),
     }
 }
 
@@ -151,6 +165,43 @@ CREATE TABLE IF NOT EXISTS game (
 CREATE TABLE IF NOT EXISTS app_settings (
     key TEXT PRIMARY KEY,
     value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS extensions (
+    id TEXT PRIMARY KEY,
+    name TEXT NOT NULL,
+    ext_type TEXT NOT NULL CHECK (
+        ext_type IN (
+            'onlinestream-provider',
+            'manga-provider',
+            'anime-torrent-provider'
+        )
+    ),
+    version TEXT NOT NULL,
+    lang TEXT NOT NULL DEFAULT 'en',
+    language TEXT NOT NULL DEFAULT 'javascript',
+    manifest_uri TEXT NOT NULL DEFAULT '',
+    enabled INTEGER NOT NULL DEFAULT 1,
+    manifest_json TEXT NOT NULL,
+    updated_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+);
+
+CREATE TABLE IF NOT EXISTS extension_preferences (
+    extension_id TEXT NOT NULL REFERENCES extensions(id)
+        ON DELETE CASCADE,
+    key TEXT NOT NULL,
+    value TEXT NOT NULL,
+    PRIMARY KEY (extension_id, key)
+);
+
+CREATE TABLE IF NOT EXISTS extension_media_links (
+    media_id INTEGER NOT NULL REFERENCES media(id)
+        ON DELETE CASCADE,
+    extension_id TEXT NOT NULL REFERENCES extensions(id)
+        ON DELETE CASCADE,
+    provider_media_id TEXT NOT NULL,
+    provider_title TEXT,
+    PRIMARY KEY (media_id, extension_id)
 );
 
 -- Personal library and progress
