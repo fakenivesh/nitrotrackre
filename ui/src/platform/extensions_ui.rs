@@ -200,7 +200,8 @@ impl ExtensionsUi {
         let Some(ExtModal::MangaReader { reader, .. }) = &mut self.modal else {
             return None;
         };
-        let area = reader.strip_viewport_rect(frame_area);
+        let area =
+            reader.strip_viewport_rect(frame_area, term_cols, term_rows, term_px_w, term_px_h);
         if area.width <= 2 || area.height <= 2 {
             return None;
         }
@@ -461,7 +462,7 @@ impl ExtensionsUi {
                         .get(chapter_idx)
                         .map(|c| c.chapter.clone())
                         .unwrap_or_default();
-                    let reader = MangaReaderState::new(pages, 75);
+                    let reader = MangaReaderState::new(pages);
                     let mode_label = match reader.mode {
                         ReaderMode::Strip => "scroll mode",
                         ReaderMode::Page => "page mode",
@@ -1190,8 +1191,10 @@ impl ExtensionsUi {
                     Some(msg)
                 }
                 KeyCode::Char('+') | KeyCode::Char('=') => {
-                    reader.adjust_width(10);
-                    let pct = reader.width_pct;
+                    let (cols, rows, px_w, px_h) = crossterm::terminal::window_size()
+                        .map(|d| (d.columns, d.rows, d.width, d.height))
+                        .unwrap_or((80, 24, 0, 0));
+                    let pct = reader.adjust_width(10, Rect::new(0, 0, cols, rows), cols, rows, px_w, px_h);
                     self.modal = Some(ExtModal::MangaReader {
                         ctx,
                         chapters,
@@ -1202,8 +1205,10 @@ impl ExtensionsUi {
                     Some(format!("Reader width: {pct}%"))
                 }
                 KeyCode::Char('-') => {
-                    reader.adjust_width(-10);
-                    let pct = reader.width_pct;
+                    let (cols, rows, px_w, px_h) = crossterm::terminal::window_size()
+                        .map(|d| (d.columns, d.rows, d.width, d.height))
+                        .unwrap_or((80, 24, 0, 0));
+                    let pct = reader.adjust_width(-10, Rect::new(0, 0, cols, rows), cols, rows, px_w, px_h);
                     self.modal = Some(ExtModal::MangaReader {
                         ctx,
                         chapters,
@@ -1886,7 +1891,11 @@ impl ExtensionsUi {
                     .get(*chapter_idx)
                     .map(|c| c.chapter.as_str())
                     .unwrap_or("?");
-                let reader_area = reader.strip_viewport_rect(full);
+                let (cols, rows, px_w, px_h) = crossterm::terminal::window_size()
+                    .map(|d| (d.columns, d.rows, d.width, d.height))
+                    .unwrap_or((full.width, full.height, 0, 0));
+                let reader_area = reader.strip_viewport_rect(full, cols, rows, px_w, px_h);
+                let eff_pct = reader.effective_width_pct(full, cols, rows, px_w, px_h);
                 let title = match reader.mode {
                     ReaderMode::Strip => format!(
                         " {} · Ch. {} · {}% ({}/{}) [Scroll {}%] ",
@@ -1895,7 +1904,7 @@ impl ExtensionsUi {
                         reader.scroll_percent(),
                         reader.current_segment_index() + 1,
                         reader.pages.len(),
-                        reader.width_pct
+                        eff_pct
                     ),
                     ReaderMode::Page => format!(
                         " {} · Ch. {} · Page {}/{} [Page] ",

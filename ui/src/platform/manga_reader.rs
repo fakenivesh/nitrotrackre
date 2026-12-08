@@ -43,8 +43,8 @@ pub struct MangaReaderState {
 }
 
 impl MangaReaderState {
-    pub fn new(pages: Vec<PathBuf>, default_width_pct: u16) -> Self {
-        let mut strip_width: u32 = 0;
+    pub fn new(pages: Vec<PathBuf>) -> Self {
+        let mut widths = Vec::with_capacity(pages.len());
         let mut raw_dims = Vec::with_capacity(pages.len());
         let mut looks_like_strip = false;
 
@@ -53,16 +53,20 @@ impl MangaReaderState {
             if w > 0 && (h as f64 / w as f64) > 2.2 {
                 looks_like_strip = true;
             }
-            if strip_width == 0 && w > 0 {
-                strip_width = w;
+            if w > 0 {
+                widths.push(w);
             }
             raw_dims.push((w.max(1), h.max(1)));
         }
+        widths.sort_unstable();
+        let mut strip_width = widths
+            .get(widths.len() / 2)
+            .copied()
+            .unwrap_or(800)
+            .clamp(320, 1080);
         if strip_width == 0 {
             strip_width = 800;
         }
-        // Cap internal strip width so high-res webtoons blit and transfer at 60fps.
-        strip_width = strip_width.min(1080);
 
         let mut segments = Vec::with_capacity(pages.len());
         let mut cursor_y: u32 = 0;
@@ -94,8 +98,8 @@ impl MangaReaderState {
             strip_width,
             total_height: cursor_y.max(1),
             scroll_y: 0,
-            last_slice_h: 900,
-            width_pct: default_width_pct.clamp(40, 100),
+            last_slice_h: 1100,
+            width_pct: 0, // 0 = auto portrait column width
             cached_pages: HashMap::new(),
             cache_order: VecDeque::new(),
             last_slice_key: None,
@@ -142,26 +146,74 @@ impl MangaReaderState {
         self.last_slice_rgb = None;
     }
 
-    pub fn adjust_width(&mut self, delta: i16) {
-        let next = (self.width_pct as i16 + delta).clamp(40, 100) as u16;
-        if next != self.width_pct {
-            self.width_pct = next;
-            self.invalidate_slice();
+    pub fn effective_width_pct(
+        &self,
+        frame_area: Rect,
+        term_cols: u16,
+        term_rows: u16,
+        term_px_w: u16,
+        term_px_h: u16,
+    ) -> u16 {
+        if self.width_pct > 0 {
+            return self.width_pct.clamp(25, 100);
         }
+        // Auto-size to a ~0.78 portrait aspect column so long strips aren't zoomed ultra-wide.
+        let outer_w = frame_area.width.saturating_sub(2).max(1) as f64;
+        let outer_h = frame_area.height.saturating_sub(3).max(1) as f64;
+        let (cell_w, cell_h) = if term_cols > 0 && term_rows > 0 && term_px_w > 0 && term_px_h > 0 {
+            (
+                term_px_w as f64 / term_cols as f64,
+                term_px_h as f64 / term_rows as f64,
+            )
+        } else {
+            (1.0, 2.0)
+        };
+        let avail_px_w = outer_w * cell_w;
+        let avail_px_h = outer_h * cell_h;
+        let ideal_px_w = avail_px_h * 0.78;
+        let pct = ((ideal_px_w / avail_px_w.max(1.0)) * 100.0).round() as u16;
+        pct.clamp(35, 96)
     }
 
-    pub fn strip_viewport_rect(&self, frame_area: Rect) -> Rect {
+    pub fn adjust_width(
+        &mut self,
+        delta: i16,
+        frame_area: Rect,
+        term_cols: u16,
+        term_rows: u16,
+        term_px_w: u16,
+        term_px_h: u16,
+    ) -> u16 {
+        let base = self.effective_width_pct(frame_area, term_cols, term_rows, term_px_w, term_px_h);
+        let next = (base as i16 + delta).clamp(25, 100) as u16;
+        self.width_pct = next;
+        self.invalidate_slice();
+        next
+    }
+
+    pub fn strip_viewport_rect(
+        &self,
+        frame_area: Rect,
+        term_cols: u16,
+        term_rows: u16,
+        term_px_w: u16,
+        term_px_h: u16,
+    ) -> Rect {
         let outer = Rect {
             x: frame_area.x,
             y: frame_area.y,
             width: frame_area.width,
             height: frame_area.height.saturating_sub(1),
         };
-        if self.mode == ReaderMode::Page || self.width_pct >= 100 || outer.width <= 40 {
+        if self.mode == ReaderMode::Page || outer.width <= 36 {
             return outer;
         }
-        let target_w = ((outer.width as u32 * self.width_pct as u32) / 100)
-            .max(30)
+        let pct = self.effective_width_pct(frame_area, term_cols, term_rows, term_px_w, term_px_h);
+        if pct >= 100 {
+            return outer;
+        }
+        let target_w = ((outer.width as u32 * pct as u32) / 100)
+            .max(28)
             .min(outer.width as u32) as u16;
         let x = outer.x + outer.width.saturating_sub(target_w) / 2;
         Rect {
@@ -292,9 +344,9 @@ pub fn kitty_draw_rgb_atomic(
     area: Rect,
     slice_h: u32,
 ) -> io::Result<()> {
-    let cols = area.width.saturating_sub(2);
+    let max_cols = area.width.saturating_sub(2);
     let max_rows = area.height.saturating_sub(2);
-    if cols == 0 || max_rows == 0 || width == 0 || height == 0 {
+    if max_cols == 0 || max_rows == 0 || width == 0 || height == 0 {
         return Ok(());
     }
     let rows = if height < slice_h {
@@ -307,6 +359,7 @@ pub fn kitty_draw_rgb_atomic(
     let mut out = io::BufWriter::new(io::stdout().lock());
 
     // Begin Kitty synchronized output + move cursor to inner top-left cell (1-based).
+    // Passing `r={rows}` without `c` tells Kitty to preserve exact 1:1 pixel aspect ratio.
     write!(
         out,
         "\x1b[?2026h\x1b[{};{}H",
@@ -324,7 +377,7 @@ pub fn kitty_draw_rgb_atomic(
         if idx == 0 {
             write!(
                 out,
-                "\x1b_Ga=T,f=24,s={width},v={height},c={cols},r={rows},i={STRIP_IMAGE_ID},C=1,q=2,m={more};{chunk}\x1b\\"
+                "\x1b_Ga=T,f=24,s={width},v={height},r={rows},i={STRIP_IMAGE_ID},C=1,q=2,m={more};{chunk}\x1b\\"
             )?;
         } else {
             write!(out, "\x1b_Gm={more};{chunk}\x1b\\")?;
